@@ -19,11 +19,14 @@ import (
 var desktopWechatPorts = []int{14013, 14014, 14015, 13013, 13014, 13015}
 
 type quickLoginSession struct {
-	CreatedAt time.Time
-	Product   string
-	State     string
-	ProxySpec proxysource.Spec
-	ProxyIn   accountProxyIn
+	CreatedAt     time.Time
+	Product       string
+	State         string
+	DeviceGUID    string
+	DeviceQimei36 string
+	Client        *qr.Client
+	ProxySpec     proxysource.Spec
+	ProxyIn       accountProxyIn
 }
 
 func (a *App) handleQuickLoginRoot(w http.ResponseWriter, r *http.Request) {
@@ -51,25 +54,49 @@ func (a *App) handleQuickLoginRoot(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnprocessableEntity, "本机微信快捷授权支持应用宝和 QQ 浏览器，其他渠道请扫码")
 		return
 	}
-	oauth, err := qr.OAuthURL(product)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "生成授权参数失败")
-		return
-	}
-	authorize, _ := url.Parse(oauth)
-	params := authorize.Query()
 	normalizedBody, proxySpec, err := a.normalizeAccountProxyInput(r.Context(), proxyBody)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	client := a.qr
+	if proxySpec.Mode != "direct" {
+		var resolvedProxy string
+		client, resolvedProxy, err = a.qrClientForSpec(r.Context(), proxySpec)
+		if err != nil {
+			writeError(w, http.StatusBadGateway, err.Error())
+			return
+		}
+		if normalizedBody.ScanOnly && normalizedBody.ProviderProfileID != nil && normalizedBody.RegionCity != "" {
+			if err := a.verifyRegionalScanExit(r.Context(), resolvedProxy, normalizedBody); err != nil {
+				writeError(w, http.StatusBadGateway, err.Error())
+				return
+			}
+		}
+	}
+	prepared, err := client.PrepareQuickLogin(r.Context(), product)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "生成授权参数失败："+err.Error())
+		return
+	}
+	authorize, _ := url.Parse(prepared.OAuthURL)
+	params := authorize.Query()
 	sessionID, err := randomSessionID()
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	a.mu.Lock()
-	a.quickSessions[sessionID] = quickLoginSession{CreatedAt: time.Now(), Product: product, State: params.Get("state"), ProxySpec: proxySpec, ProxyIn: normalizedBody}
+	a.quickSessions[sessionID] = quickLoginSession{
+		CreatedAt:     time.Now(),
+		Product:       product,
+		State:         params.Get("state"),
+		DeviceGUID:    prepared.DeviceGUID,
+		DeviceQimei36: prepared.DeviceQimei36,
+		Client:        client,
+		ProxySpec:     proxySpec,
+		ProxyIn:       normalizedBody,
+	}
 	a.mu.Unlock()
 
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -132,14 +159,32 @@ func (a *App) handleQuickLogin(w http.ResponseWriter, r *http.Request) {
 	client := a.qr
 	var result protocol.LoginBufferResult
 	if session.ProxySpec.Mode == "direct" && session.Product != "qbbrowser" {
-		result, err = a.exchangeAuthCode(r.Context(), code)
+		if a.exchangeAuthCode != nil {
+			result, err = a.exchangeAuthCode(r.Context(), code, session.State)
+		} else {
+			result, err = a.qr.GetLoginBufferFromCodeForProductDevice(r.Context(), code, session.Product, session.State, session.DeviceGUID, session.DeviceQimei36)
+		}
 	} else {
-		client, _, err = a.qrClientForSpec(r.Context(), session.ProxySpec)
+		client = session.Client
+		if client == nil {
+			var resolvedProxy string
+			client, resolvedProxy, err = a.qrClientForSpec(r.Context(), session.ProxySpec)
+			if err == nil && session.ProxyIn.ScanOnly && session.ProxyIn.ProviderProfileID != nil && session.ProxyIn.RegionCity != "" {
+				err = a.verifyRegionalScanExit(r.Context(), resolvedProxy, session.ProxyIn)
+			}
+		}
 		if err == nil {
-			result, err = client.GetLoginBufferFromCodeForProduct(r.Context(), code, session.Product)
+			result, err = client.GetLoginBufferFromCodeForProductDevice(r.Context(), code, session.Product, session.State, session.DeviceGUID, session.DeviceQimei36)
 		}
 	}
 	if err != nil {
+		if writeCallbackError(w, err) {
+			return
+		}
+		if session.ProxyIn.ScanOnly && session.ProxyIn.RegionCity != "" {
+			writeError(w, http.StatusConflict, "地区代理快速授权失败，请重新定位或改选城市后再试")
+			return
+		}
 		writeError(w, http.StatusConflict, "quick authorization failed: "+err.Error())
 		return
 	}
@@ -160,7 +205,7 @@ func (a *App) handleQuickLogin(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusForbidden, err.Error())
 		return
 	}
-	account, err := a.storeFromScan(r.Context(), result.LoginBuffer, result.Credentials, userInfo)
+	account, err := a.storeFromScan(r.Context(), result.LoginBuffer, result.Credentials, userInfo, session.ProxyIn.ScanOnly)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -183,10 +228,6 @@ func (a *App) handleQuickLogin(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, account.Public())
 }
 
-func parseQuickAuthorizeRedirect(raw string) (string, error) {
-	return parseQuickAuthorizeRedirectForProduct(raw, "appstore", qr.OAuthState)
-}
-
 func parseQuickAuthorizeRedirectForProduct(raw, product, state string) (string, error) {
 	u, err := url.Parse(strings.TrimSpace(raw))
 	host, path := "yybadaccess.3g.qq.com", "/pc_yyb/pcyyb_oauth"
@@ -197,9 +238,6 @@ func parseQuickAuthorizeRedirectForProduct(raw, product, state string) (string, 
 		return "", fmt.Errorf("invalid quick authorization redirect")
 	}
 	query := u.Query()
-	if state == "" && product != "qbbrowser" {
-		state = qr.OAuthState
-	}
 	if query.Get("state") != state || state == "" || len(query["state"]) != 1 || len(query["code"]) != 1 || product != "qbbrowser" && query.Get("login_type") != "WX" {
 		return "", fmt.Errorf("invalid quick authorization state")
 	}

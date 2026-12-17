@@ -7,6 +7,7 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -15,10 +16,18 @@ import (
 )
 
 const (
-	qingLongTypeSetting     = "qinglong_type"
-	qingLongURLSetting      = "qinglong_url"
-	qingLongClientIDSetting = "qinglong_client_id"
-	qingLongSecretSetting   = "qinglong_client_secret"
+	qingLongTypeSetting          = "qinglong_type"
+	qingLongURLSetting           = "qinglong_url"
+	qingLongClientIDSetting      = "qinglong_client_id"
+	qingLongSecretSetting        = "qinglong_client_secret"
+	qingLongServerAddrSetting    = "qinglong_server_addr"
+	qingLongServerEnvNameSetting = "qinglong_server_env_name"
+	defaultPanelServerEnvName    = "YYB_SERVER"
+)
+
+var (
+	validPanelEnvVarName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,63}$`)
+	validPanelServerAddr = regexp.MustCompile(`^[A-Za-z0-9_.:/-]+$`)
 )
 
 type accountRemarkIn struct {
@@ -27,11 +36,21 @@ type accountRemarkIn struct {
 }
 
 type qingLongConfigIn struct {
-	Type         string `json:"type"`
-	URL          string `json:"url"`
-	ClientID     string `json:"client_id"`
-	ClientSecret string `json:"client_secret"`
-	Clear        bool   `json:"clear"`
+	Type          string  `json:"type"`
+	URL           string  `json:"url"`
+	ClientID      string  `json:"client_id"`
+	ClientSecret  string  `json:"client_secret"`
+	ServerAddr    *string `json:"server_addr"`
+	ServerFormat  *string `json:"server_format"`
+	ServerEnvName *string `json:"server_env_name"`
+	Clear         bool    `json:"clear"`
+}
+
+func requestedServerAddr(body qingLongConfigIn) *string {
+	if body.ServerAddr != nil {
+		return body.ServerAddr
+	}
+	return body.ServerFormat
 }
 
 // Panel credentials are kept separately for each driver. The legacy keys are
@@ -107,9 +126,11 @@ func (a *App) handleQingLongConfig(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			activeType, _, _, _ := a.qinglong.configuration()
+			envName, _ := a.qingLongServerEnvName(r.Context())
 			writeJSON(w, http.StatusOK, map[string]any{
 				"type": activeType, "active_type": activeType,
 				"configured": a.qinglong.configured(), "restricted": true,
+				"server_env_name": envName,
 			})
 			return
 		}
@@ -132,14 +153,22 @@ func (a *App) handleQingLongConfig(w http.ResponseWriter, r *http.Request) {
 				"configured":        strings.TrimSpace(urlValue) != "" && strings.TrimSpace(secretValue) != "",
 			}
 		}
+		serverAddr, serverCustom := a.qingLongServerSetting(r.Context())
+		envName, envCustom := a.qingLongServerEnvName(r.Context())
 		writeJSON(w, http.StatusOK, map[string]any{
-			"type":              pType,
-			"active_type":       activeType,
-			"url":               baseURL,
-			"client_id":         clientID,
-			"secret_configured": strings.TrimSpace(secret) != "",
-			"configured":        profileConfigured,
-			"profiles":          profiles,
+			"type":                  pType,
+			"active_type":           activeType,
+			"url":                   baseURL,
+			"client_id":             clientID,
+			"secret_configured":     strings.TrimSpace(secret) != "",
+			"configured":            profileConfigured,
+			"server_addr":           serverAddr,
+			"server_default":        strings.TrimSpace(a.cfg.QingLongServer),
+			"server_customized":     serverCustom,
+			"server_env_name":       envName,
+			"server_env_default":    a.defaultServerEnvName(),
+			"server_env_customized": envCustom,
+			"profiles":              profiles,
 		})
 	case http.MethodPut:
 		var body qingLongConfigIn
@@ -169,6 +198,21 @@ func (a *App) handleQingLongConfig(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusOK, map[string]any{"type": pType, "configured": false, "connected": false})
 			return
 		}
+		serverAddrInput := requestedServerAddr(body)
+		if serverAddrInput != nil {
+			customAddr := strings.TrimSpace(*serverAddrInput)
+			if customAddr != "" && !validPanelServerAddr.MatchString(customAddr) {
+				writeError(w, http.StatusBadRequest, "对外服务地址格式不合法，仅允许字母、数字及 _ . : / -")
+				return
+			}
+		}
+		if body.ServerEnvName != nil {
+			customEnvName := strings.TrimSpace(*body.ServerEnvName)
+			if customEnvName != "" && !validPanelEnvVarName.MatchString(customEnvName) {
+				writeError(w, http.StatusBadRequest, "面板环境变量名格式不合法，须以字母或下划线开头，仅含字母、数字和下划线")
+				return
+			}
+		}
 		pType := strings.ToLower(strings.TrimSpace(body.Type))
 		pType = normalizePanelType(pType)
 		baseURL := strings.TrimRight(strings.TrimSpace(body.URL), "/")
@@ -197,15 +241,43 @@ func (a *App) handleQingLongConfig(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadGateway, panelName+"连接测试失败："+err.Error())
 			return
 		}
+		prevAddr, _ := a.qingLongServerSetting(r.Context())
+		prevEnvName, _ := a.qingLongServerEnvName(r.Context())
+		if serverAddrInput != nil {
+			customAddr := strings.TrimSpace(*serverAddrInput)
+			if err := a.db.SetSetting(r.Context(), qingLongServerAddrSetting, customAddr); err != nil {
+				writeError(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+		}
+		if body.ServerEnvName != nil {
+			customEnvName := strings.TrimSpace(*body.ServerEnvName)
+			if err := a.db.SetSetting(r.Context(), qingLongServerEnvNameSetting, customEnvName); err != nil {
+				writeError(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+		}
 		if err := a.persistQingLongConfig(r.Context(), pType, baseURL, clientID, secret); err != nil {
 			writeError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
 		a.qinglong.reconfigure(pType, baseURL, clientID, secret)
-		writeJSON(w, http.StatusOK, map[string]any{
+		serverAddr, serverCustom := a.qingLongServerSetting(r.Context())
+		envName, envCustom := a.qingLongServerEnvName(r.Context())
+		reply := map[string]any{
 			"type": pType, "url": baseURL, "client_id": clientID, "secret_configured": true,
 			"configured": true, "connected": true,
-		})
+			"server_addr": serverAddr, "server_default": strings.TrimSpace(a.cfg.QingLongServer), "server_customized": serverCustom,
+			"server_env_name": envName, "server_env_default": a.defaultServerEnvName(), "server_env_customized": envCustom,
+		}
+		if serverAddr != prevAddr || envName != prevEnvName {
+			if refreshErr := a.refreshAllManagedJobCommands(r.Context()); refreshErr != nil {
+				reply["warning"] = "面板配置已保存，但部分账号托管任务环境变量同步失败：" + refreshErr.Error()
+			} else {
+				reply["jobs_updated"] = true
+			}
+		}
+		writeJSON(w, http.StatusOK, reply)
 	default:
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 	}
@@ -313,8 +385,9 @@ func (a *App) handleQingLongSync(w http.ResponseWriter, r *http.Request) {
 			responseValue = nil
 		}
 	}
+	envName, _ := a.qingLongServerEnvName(r.Context())
 	writeJSON(w, http.StatusOK, map[string]any{
-		"account": acc.Public(), "name": "YYB_SERVER", "value": responseValue, "added": added,
+		"account": acc.Public(), "name": envName, "value": responseValue, "added": added,
 		// The account the variable lists: the primary when acc is a fleet member.
 		"synced_id": a.panelRepresentative(r.Context(), acc).ID,
 	})
@@ -379,12 +452,13 @@ func (a *App) handleQingLongSyncAll(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	envs, err := a.qinglong.listEnvs(r.Context(), "YYB_SERVER")
+	envName, _ := a.qingLongServerEnvName(r.Context())
+	envs, err := a.qinglong.listEnvs(r.Context(), envName)
 	if err != nil {
 		writeError(w, http.StatusBadGateway, err.Error())
 		return
 	}
-	env, err := selectYYBServerEnv(envs)
+	env, err := selectYYBServerEnv(envs, envName)
 	if err != nil {
 		writeError(w, http.StatusBadGateway, err.Error())
 		return
@@ -394,6 +468,7 @@ func (a *App) handleQingLongSyncAll(w http.ResponseWriter, r *http.Request) {
 		currentValue, remarks = env.Value, env.Remarks
 	}
 	remarks = managedYYBServerRemarks(remarks, accounts)
+	serverAddr, _ := a.qingLongServerSetting(r.Context())
 	value := currentValue
 	added := 0
 	pending := map[int64]string{}
@@ -404,17 +479,20 @@ func (a *App) handleQingLongSyncAll(w http.ResponseWriter, r *http.Request) {
 			writeError(w, 500, "读取待同步引用失败")
 			return
 		}
+	}
+	value = reconcileYYBServerEntries(value, accounts, a.cfg.QingLongRefMode, true)
+	for _, acc := range accounts {
 		if fleetPrimaryOf(acc) > 0 && fleetPrimaryOf(acc) != acc.ID {
 			// A member is listed through its primary, which is in this loop too.
 			continue
 		}
 		var changed bool
-		value, changed = mergeYYBServerValue(value, a.cfg.QingLongServer, acc, a.cfg.QingLongRefMode)
+		value, changed = mergeYYBServerValue(value, serverAddr, acc, a.cfg.QingLongRefMode)
 		if changed {
 			added++
 		}
 	}
-	if err := a.saveYYBServerEnv(r.Context(), env, value, remarks); err != nil {
+	if err := a.saveYYBServerEnv(r.Context(), env, envName, value, remarks); err != nil {
 		writeError(w, http.StatusBadGateway, err.Error())
 		return
 	}
@@ -422,7 +500,7 @@ func (a *App) handleQingLongSyncAll(w http.ResponseWriter, r *http.Request) {
 		_ = a.db.CompleteAccountReferences(r.Context(), id, snapshot)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"name": "YYB_SERVER", "value": value, "accounts": len(accounts), "added": added,
+		"name": envName, "value": value, "accounts": len(accounts), "added": added,
 	})
 }
 
@@ -446,11 +524,12 @@ func (a *App) syncAccountToQingLong(ctx context.Context, acc *store.WechatAccoun
 	if err != nil {
 		return "", false, err
 	}
-	envs, err := a.qinglong.listEnvs(ctx, "YYB_SERVER")
+	envName, _ := a.qingLongServerEnvName(ctx)
+	envs, err := a.qinglong.listEnvs(ctx, envName)
 	if err != nil {
 		return "", false, err
 	}
-	env, err := selectYYBServerEnv(envs)
+	env, err := selectYYBServerEnv(envs, envName)
 	if err != nil {
 		return "", false, err
 	}
@@ -467,12 +546,146 @@ func (a *App) syncAccountToQingLong(ctx context.Context, acc *store.WechatAccoun
 	if err != nil {
 		return "", false, err
 	}
-	value, added := mergeYYBServerValue(currentValue, a.cfg.QingLongServer, a.panelRepresentative(ctx, acc), a.cfg.QingLongRefMode)
-	if err := a.saveYYBServerEnv(ctx, env, value, remarks); err != nil {
+	currentValue = reconcileYYBServerEntries(currentValue, accounts, a.cfg.QingLongRefMode, false)
+	serverAddr, _ := a.qingLongServerSetting(ctx)
+	value, added := mergeYYBServerValue(currentValue, serverAddr, a.panelRepresentative(ctx, acc), a.cfg.QingLongRefMode)
+	if err := a.saveYYBServerEnv(ctx, env, envName, value, remarks); err != nil {
 		return "", false, err
 	}
 	_ = a.db.CompleteAccountReferences(ctx, acc.ID, pending)
 	return value, added, nil
+}
+
+func (a *App) qingLongServerSetting(ctx context.Context) (string, bool) {
+	if a.db != nil {
+		if saved, err := a.db.GetSetting(ctx, qingLongServerAddrSetting); err == nil && strings.TrimSpace(saved) != "" {
+			return strings.TrimSpace(saved), true
+		}
+	}
+	return strings.TrimSpace(a.cfg.QingLongServer), false
+}
+
+func (a *App) defaultServerEnvName() string {
+	fallback := strings.TrimSpace(a.cfg.QingLongServerEnv)
+	if fallback == "" || !validPanelEnvVarName.MatchString(fallback) {
+		return defaultPanelServerEnvName
+	}
+	return fallback
+}
+
+func (a *App) qingLongServerEnvName(ctx context.Context) (string, bool) {
+	if a.db != nil {
+		if saved, err := a.db.GetSetting(ctx, qingLongServerEnvNameSetting); err == nil {
+			trimmed := strings.TrimSpace(saved)
+			if trimmed != "" && validPanelEnvVarName.MatchString(trimmed) {
+				return trimmed, true
+			}
+		}
+	}
+	return a.defaultServerEnvName(), false
+}
+
+// reconcileYYBServerEntries strips fleet sub-member references and duplicate
+// entries that resolve to the same local account, while keeping non-managed or
+// external lines intact.
+func reconcileYYBServerEntries(existing string, accounts []*store.WechatAccount, refMode string, dedupeCrossForm bool) string {
+	normalized := strings.ReplaceAll(existing, "\r\n", "\n")
+	normalized = strings.TrimRight(normalized, "\n")
+	if normalized == "" || len(accounts) == 0 {
+		return normalized
+	}
+	byID := make(map[int64]*store.WechatAccount, len(accounts))
+	byRef := make(map[string]*store.WechatAccount, len(accounts)*2)
+	for _, acc := range accounts {
+		if acc == nil {
+			continue
+		}
+		byID[acc.ID] = acc
+		byRef[strconv.FormatInt(acc.ID, 10)] = acc
+		if openID := strings.TrimSpace(acc.OpenID); openID != "" {
+			byRef[openID] = acc
+		}
+	}
+	canonicalRef := func(acc *store.WechatAccount) string {
+		if strings.EqualFold(strings.TrimSpace(refMode), "openid") && strings.TrimSpace(acc.OpenID) != "" {
+			return strings.TrimSpace(acc.OpenID)
+		}
+		return strconv.FormatInt(acc.ID, 10)
+	}
+	seenAccount := make(map[int64]bool, len(accounts))
+	seenExactLine := make(map[string]bool)
+	lines := strings.Split(normalized, "\n")
+	// Preserve the first position where each account appears so scripts that
+	// address accounts by 1-based line index do not silently shift to a
+	// different account when duplicate openid/id forms are collapsed.
+	firstLine := make(map[int64]int, len(accounts))
+	for idx, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		sep := strings.LastIndex(trimmed, "@")
+		if sep < 0 {
+			continue
+		}
+		ref := strings.TrimSpace(trimmed[sep+1:])
+		acc := byRef[ref]
+		if acc == nil {
+			continue
+		}
+		if p := fleetPrimaryOf(acc); p > 0 && p != acc.ID {
+			continue
+		}
+		if _, exists := firstLine[acc.ID]; !exists {
+			firstLine[acc.ID] = idx
+		}
+	}
+
+	kept := make([]string, 0, len(lines))
+	for idx, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		sep := strings.LastIndex(trimmed, "@")
+		if sep < 0 {
+			kept = append(kept, line)
+			continue
+		}
+		ref := strings.TrimSpace(trimmed[sep+1:])
+		acc := byRef[ref]
+		if acc == nil {
+			kept = append(kept, line)
+			continue
+		}
+		if primaryID := fleetPrimaryOf(acc); primaryID > 0 && primaryID != acc.ID {
+			primary := byID[primaryID]
+			if primary == nil {
+				kept = append(kept, line)
+				continue
+			}
+			if _, hasDirect := firstLine[primaryID]; hasDirect || seenAccount[primaryID] {
+				continue
+			}
+			seenAccount[primaryID] = true
+			rewritten := trimmed[:sep+1] + canonicalRef(primary)
+			seenExactLine[rewritten] = true
+			kept = append(kept, rewritten)
+			continue
+		}
+		if dedupeCrossForm {
+			if winIdx, ok := firstLine[acc.ID]; ok && winIdx != idx {
+				continue
+			}
+			if seenAccount[acc.ID] {
+				continue
+			}
+			if canon := canonicalRef(acc); ref != canon {
+				line = trimmed[:sep+1] + canon
+				trimmed = line
+			}
+		} else if seenExactLine[trimmed] {
+			continue
+		}
+		seenAccount[acc.ID] = true
+		seenExactLine[trimmed] = true
+		kept = append(kept, line)
+	}
+	return strings.Join(kept, "\n")
 }
 
 func (a *App) migratePendingAccountReferences(ctx context.Context, value string, acc *store.WechatAccount) (string, string, error) {
@@ -558,17 +771,20 @@ func migrateAccountOpenIDReference(value, oldID, newID string) string {
 // Prefer the active variable over disabled historical copies. Ambiguous
 // active copies require explicit reconciliation rather than losing entries
 // or silently re-enabling accounts from a stale variable.
-func selectYYBServerEnv(envs []qingLongEnv) (*qingLongEnv, error) {
+func selectYYBServerEnv(envs []qingLongEnv, envName string) (*qingLongEnv, error) {
+	if strings.TrimSpace(envName) == "" {
+		envName = defaultPanelServerEnvName
+	}
 	var active, disabled *qingLongEnv
 	disabledCount := 0
 	for i := range envs {
 		env := &envs[i]
-		if env.Name != "YYB_SERVER" {
+		if env.Name != envName {
 			continue
 		}
 		if env.enabled() {
 			if active != nil {
-				return nil, errors.New("面板存在多条已启用的 YYB_SERVER，请先在面板合并账号并仅保留一条启用记录，再同步；已有变量未被修改")
+				return nil, errors.New("面板存在多条已启用的 " + envName + "，请先在面板合并账号并仅保留一条启用记录，再同步；已有变量未被修改")
 			}
 			active = env
 		} else {
@@ -580,16 +796,19 @@ func selectYYBServerEnv(envs []qingLongEnv) (*qingLongEnv, error) {
 		return active, nil
 	}
 	if disabledCount > 1 {
-		return nil, errors.New("面板存在多条已禁用的 YYB_SERVER，请先选择并启用需要继续使用的一条，再同步；已有变量未被修改")
+		return nil, errors.New("面板存在多条已禁用的 " + envName + "，请先选择并启用需要继续使用的一条，再同步；已有变量未被修改")
 	}
 	return disabled, nil
 }
 
-func (a *App) saveYYBServerEnv(ctx context.Context, env *qingLongEnv, value, remarks string) error {
-	if env != nil {
-		return a.qinglong.updateEnv(ctx, env.ID, "YYB_SERVER", value, remarks)
+func (a *App) saveYYBServerEnv(ctx context.Context, env *qingLongEnv, envName, value, remarks string) error {
+	if strings.TrimSpace(envName) == "" {
+		envName = defaultPanelServerEnvName
 	}
-	return a.qinglong.upsertEnv(ctx, "YYB_SERVER", value, remarks)
+	if env != nil {
+		return a.qinglong.updateEnv(ctx, env.ID, envName, value, remarks)
+	}
+	return a.qinglong.upsertEnv(ctx, envName, value, remarks)
 }
 
 func managedYYBServerRemarks(existing string, accounts []*store.WechatAccount) string {
@@ -684,7 +903,8 @@ func (a *App) cleanupAccountFromQingLong(ctx context.Context, acc *store.WechatA
 	if err != nil {
 		return result, err
 	}
-	envs, err := a.qinglong.listEnvs(ctx, "YYB_SERVER")
+	envName, _ := a.qingLongServerEnvName(ctx)
+	envs, err := a.qinglong.listEnvs(ctx, envName)
 	if err != nil {
 		return result, err
 	}
@@ -692,7 +912,7 @@ func (a *App) cleanupAccountFromQingLong(ctx context.Context, acc *store.WechatA
 	changes := make([]qingLongEnvChange, 0)
 	deletions := make([]qingLongEnv, 0)
 	for _, env := range envs {
-		if env.Name != "YYB_SERVER" {
+		if env.Name != envName {
 			continue
 		}
 		value, removed := removeAccountFromYYBServer(env.Value, acc)

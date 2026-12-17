@@ -5,7 +5,7 @@
 `scripts/` 统一收录原有业务脚本和 136 个经过 YYB 多账号适配的 Python 脚本。
 已完成文件哈希、AST 结构和名称归一化去重，并覆盖普通取码、动态 AppID、手机号
 授权 code/加密包等调用形式。青龙不再直接订阅原仓库，防止更新覆盖适配层；配置、
-青龙任务统一使用 `task qinglong/scripts/脚本名.py`，脚本由本仓库审核发布。
+青龙任务统一使用 `task 525815266_YYB-Go-Enhanced/scripts/脚本名.py`，脚本由本仓库审核发布。
 
 适配取码格式、通过语法检查不等于每个商户的真实登录与活动都已验证。脚本报错应区分 YYB 取码、商户登录、具体任务三个阶段，不能只凭其他脚本成功或“未配置代理”推断根因。
 
@@ -20,10 +20,10 @@
 | [拼多多果园公众号版](拼多多果园公众号版_code版.py) | 指定样本 H5 取码及登录返回通过，签到／浇水未运行 | 2026-11-09，v0.3.1，[H5 请求复核](../docs/h5-request-review-20261109.md) | 改用 `/wx/h5code`，核对果园回调/state，失败不回退小程序；需同步更新青龙脚本，不能只升级容器；不代表长期保活已验证 |
 | [中国联通](chinaUnicom.py) | 部分功能已验证 | 2026-10-12，维护者飞牛青龙 3 个 App Token 账号实测 | 登录、Token 续期、首页签到并复查通过；服务密码真实登录和其他活动未验证，不能直接使用 YYB 登录 |
 | [寻星电玩网页积分](findstars_web_points.py) | 部分功能已验证 | 2026-10-16，维护者飞牛青龙实测 | 本人授权 HAR 导入 FS-Token、领取闲置 N1 卡槽奖励并复查积分通过；不支持 YYB 代替公众号网页授权 |
-| [迪卡侬](迪卡侬_code版.py) | 用户反馈可用 | 2026-10-17，#95 对照日志 | 反馈者账号签到成功，不代表维护者已验证全部任务或其他账号 |
-| [京东 CK 采集](京东CK采集_code版.py) | 默认停用（用网站应用 AppID 取码会使授权被上游拒绝，v0.2.74；`YYB_ALLOW_WEBSITE_APPID=1` 才运行） | 2026-10-10，#81 | 已修复漏读重定向 Cookie；若上游仅返回 skey，仍无法生成完整 pt_key/pt_pin，未确认真实 CK 获取恢复 |
-| [爱隐形](爱隐形_code版.py) | 签到响应兼容已修复，完整业务待回测 | 2026-10-21，#98 解包线索、#95 会员登录反馈、维护者只读响应实测 | 兼容 `error_code=0` 与新格式 `code=1/success=true/failed=false`；维护者尚未验证会员签到成功 |
-| [东呈](东呈_code版.py) | 登录待适配 | 2026-10-21，#95 新反馈及源码核对 | code 登录接口原为推断，尚无成功链路依据；已修正签到失败计入成功、HTTP 失败接收 token、跨账号继承会话及已配置 blackbox 未发送的问题，不代表真实登录已恢复 |
+| [迪卡侬](迪卡侬_code版.py) | 用户反馈可用 | 2026-10-17，[#95 对照日志](https://github.com/525815266/YYB-Go-Enhanced/issues/95) | 反馈者账号签到成功，不代表维护者已验证全部任务或其他账号 |
+| [京东 CK 采集](京东CK采集_code版.py) | 默认停用（用网站应用 AppID 取码会使授权被上游拒绝，v0.2.74；`YYB_ALLOW_WEBSITE_APPID=1` 才运行） | 2026-10-10，[#81](https://github.com/525815266/YYB-Go-Enhanced/issues/81) | 已修复漏读重定向 Cookie；若上游仅返回 skey，仍无法生成完整 pt_key/pt_pin，未确认真实 CK 获取恢复 |
+| [爱隐形](爱隐形_code版.py) | 签到响应兼容已修复，完整业务待回测 | 2026-10-21，[#98](https://github.com/525815266/YYB-Go-Enhanced/pull/98) 解包线索、[#95](https://github.com/525815266/YYB-Go-Enhanced/issues/95) 会员登录反馈、维护者只读响应实测 | 兼容 `error_code=0` 与新格式 `code=1/success=true/failed=false`；维护者尚未验证会员签到成功 |
+| [东呈](东呈_code版.py) | 登录待适配 | 2026-10-21，[#95](https://github.com/525815266/YYB-Go-Enhanced/issues/95) 新反馈及源码核对 | code 登录接口原为推断，尚无成功链路依据；已修正签到失败计入成功、HTTP 失败接收 token、跨账号继承会话及已配置 blackbox 未发送的问题，不代表真实登录已恢复 |
 
 “定时已启用 / 运行中 / 已停用”只说明青龙任务状态，与上表的业务可用性分开看。此记录只对应本仓库脚本；同名的第三方脚本不继承验证结论。后续反馈请附准确文件名、版本、验证日期、成功或失败的业务步骤及脱敏日志，以便更新范围；不要公开 Token、Cookie、OpenID 或完整 HAR。目前控制台尚未展示这张状态表，也不会根据一条账号错误自动修改全局脚本状态。
 
@@ -32,7 +32,7 @@
 
 ## 爱隐形适配状态（#95 / #98，2026-10-21）
 
-感谢 @greenwave1987 在 PR #98 提供小程序解包线索。`爱隐形_code版.py` 改用 `POST /sso/login/minalogin`，提交 `{"sourceChannel":"Mina","code":"微信登录code"}`，不再把 code 当作 `baselogin` 的参数。原 [UserId 脚本](https://github.com/3ixi/autoscripts/blob/bae528cb8d28ec751d86daea3bbd89a699b8ba2b/aiyx.py) 的 `baselogin` 路径不等于 code 换会员身份的流程。
+感谢 @greenwave1987 在 [PR #98](https://github.com/525815266/YYB-Go-Enhanced/pull/98) 提供小程序解包线索。`爱隐形_code版.py` 改用 `POST /sso/login/minalogin`，提交 `{"sourceChannel":"Mina","code":"微信登录code"}`，不再把 code 当作 `baselogin` 的参数。原 [UserId 脚本](https://github.com/3ixi/autoscripts/blob/bae528cb8d28ec751d86daea3bbd89a699b8ba2b/aiyx.py) 的 `baselogin` 路径不等于 code 换会员身份的流程。
 
 维护者在飞牛青龙对 2 个自有 YYB 账号实际取码、调用 minalogin，均返回 HTTP 200、顶层 `open_id / union_id / user_id` 字段与空 `error_code`。测试账号未取得会员 `user_id`，因此没有继续提交签到，也没有保存空身份；**这证明已到达身份响应阶段，尚不代表会员登录和签到已恢复**。脚本兼容顶层与 `data` 包裹的身份响应，并先检查业务失败码，避免错误响应中夹带 user_id 时误存缓存。
 
@@ -96,7 +96,7 @@ Issue #66 中出现的 `Tuple[Dict[str, str] ...`、`str) ->` 等任务名，不
 先在青龙容器内安装管理工具：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/SJZYKJ/wxcode-yyb-fusion-docker/main/src/tools/yyb-scriptctl.sh \
+curl -fsSL https://raw.githubusercontent.com/525815266/YYB-Go-Enhanced/main/tools/yyb-scriptctl.sh \
   -o /ql/data/scripts/yyb-scriptctl.sh
 chmod +x /ql/data/scripts/yyb-scriptctl.sh
 ```
@@ -124,7 +124,7 @@ bash /ql/data/scripts/yyb-scriptctl.sh install 麦富迪_code版.py \
 但拒绝创建任务，必须由用户明确传入执行时间；不会再给所有脚本套用同一个随机时间。
 工具按完整任务命令查重，再次执行 `install` 会更新原任务的名称和 cron，不会重复创建。
 
-默认目录对应青龙订阅名 `qinglong`。如果实际目录不同，可设置：
+默认目录对应青龙订阅名 `525815266_YYB-Go-Enhanced_main`。如果实际目录不同，可设置：
 
 ```bash
 export YYB_SCRIPT_DIR=/ql/data/scripts/你的仓库目录/scripts
@@ -166,11 +166,12 @@ export YYB_TASK_PREFIX=你的仓库目录/scripts
 v0.2.19 起服务端也兼容旧脚本的 `/healthz`。同一服务地址只探测一次（失败也不重复），
 并校验 YYB JSON 响应，防止反向代理返回 HTML 页面被误判为健康。服务可达不代表微信账号有效。
 
-这个目录收录了对 `SuperNaiBA/YYB-GO-Script` 中已确认报错脚本的最小修复版，用于 wxcode-YYB 多账号调用。
+这个目录收录了对 `SuperNaiBA/YYB-GO-Script` 中已确认报错脚本的最小修复版，用于 YYB Go 多账号调用。
 
 ## 已修复
 
-- `京东CK采集_code版.py`：区分完整 `pt_key/pt_pin` 与仅下发 `skey` 的响应；缺少票据时不生成或缓存 `JD_COOKIE`，HTTP 错误也不接受响应票据。失败日志只显示状态码和票据是否存在，不打印原始登录正文。完成京东绑定不保证下发 `pt_key`，`skey` 不能直接替代它。脚本保留历史 AppID `wx2f5d8f9715c59d10`；目前没有验证过改用 `wx91d27dbf599dff74` 后取得 `pt_key` 的新方案，不能承诺更换 AppID 即恢复。后续进展见 #81。这次更新只需重新拉取脚本。
+- `lz飞天.py`（#165，v0.3.5）：旧脚本虽然获取了新的 YYB code，实际仍反复解同一份写死的 `xcxData`；这不是 code 换新会员 token。现删除共享数据和旧 code 兜底，按账号配置本人当前 `LZ_XCX_DATA` 后，decode 的 token 必须通过会员信息查询才保存。支持 JSON 对象 `{"YYB地址@账号ID":"该账号的xcxData"}`；仅一个账号时可直接填写一个值，多账号不共享单值。旧缓存因来源无法确认不再复用。验证异常保留新版缓存；登录或签到失败停止该账号，不自动重放签到或继续活动。不要把 xcxData、token 或响应正文贴到 issue。**YYB code 仍不能单独登录/续期飞天会员；没有本人当前登录数据时会明确停止，真实登录/签到尚待验收。** 只更新服务端不会更新青龙里的脚本，请重新拉取本文件。
+- `京东CK采集_code版.py`：区分完整 `pt_key/pt_pin` 与仅下发 `skey` 的响应；缺少票据时不生成或缓存 `JD_COOKIE`，HTTP 错误也不接受响应票据。失败日志只显示状态码和票据是否存在，不打印原始登录正文。完成京东绑定不保证下发 `pt_key`，`skey` 不能直接替代它。脚本保留历史 AppID `wx2f5d8f9715c59d10`；目前没有验证过改用 `wx91d27dbf599dff74` 后取得 `pt_key` 的新方案，不能承诺更换 AppID 即恢复。后续进展见 [#81](https://github.com/525815266/YYB-Go-Enhanced/issues/81)。这次更新只需重新拉取脚本。
 - `DDYX.py`、`DSMMHYSCQD.py`、`DSTX.py`、`DTSH.py`、`JTC.py`、`JYXEJYFHS.py`、`LDXQ.py`、`NWDJG.py`、`NXDC.py`、`QC.py`、`SANF.py`、`THYC.py`、`XFJ.py`、`byd_sign.py`：修复 `YYB_SERVER` 配置提示代码的缩进错误。
 - `WRN.py`：补充实际运行所需的 `sys` 导入。
 - `MS.js`：兼容会员信息的新旧返回结构，缺少 `memberId` 时停止当前账号，避免连续异常。
@@ -292,7 +293,7 @@ FINDSTARS_TOKENS=备注#FS-Token
 JWT 有效期及活动验证码，再按账号向指定选手提交一次投票。脚本尊重活动每日额度，
 不会绕过验证码或重复刷同一账号。
 
-该活动使用公众号 `snsapi_base` OAuth，不是小程序 `wx.login`。当前 wxcode-YYB 的 iLink
+该活动使用公众号 `snsapi_base` OAuth，不是小程序 `wx.login`。当前 YYB Go 的 iLink
 会话无法直接生成公众号 OAuth code；首次需由账号本人打开活动链接授权，再从本人抓包
 导入 `app_access_token`：
 

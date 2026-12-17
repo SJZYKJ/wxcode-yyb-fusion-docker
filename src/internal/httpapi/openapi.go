@@ -168,7 +168,7 @@ func newOpenAPISpec() map[string]any {
 					[]string{"account-links"},
 					"生成一次性账号扫码授权链接",
 					nil,
-					jsonRequestBody(freeFormObjectSchema("kind=update 或 add；ref 为基础账号 ID/UIN/OpenID；ttl_seconds 可选，范围 60-604800。allow_multi_channel 默认 false，开启后同一微信可授权多个渠道，逐个保存并归组，点击 finish 或原有效期结束后关闭链接。product 为单渠道或初始渠道，单渠道 update 跨渠道需 confirm_switch=true。")),
+					jsonRequestBody(freeFormObjectSchema("kind=update 或 add；ref 为基础账号 ID/UIN/OpenID；ttl_seconds 可选，范围 60-604800。scan_proxy_profile_id 可指定本次使用的品赞或巨量配置档，扫码人需选择省市，授权完成后服务器直连保活。allow_multi_channel 默认 false，开启后同一微信可授权多个渠道，逐个保存并归组，点击 finish 或原有效期结束后关闭链接。product 为单渠道或初始渠道，单渠道 update 跨渠道需 confirm_switch=true。")),
 					defaulted(map[string]any{
 						"200": jsonResponse("授权链接。数据库用 SHA-256 校验令牌，并加密保存可恢复地址。", freeFormObjectSchema("url、expires_at、one_time、allow_multi_channel。")),
 					}),
@@ -188,7 +188,7 @@ func newOpenAPISpec() map[string]any {
 					[]string{"account-links"},
 					"为一次性授权链接创建二维码",
 					[]map[string]any{pathStringParam("token", "随机不可逆 bearer token。")},
-					jsonOptionalRequestBody(objectSchema(nil, map[string]any{"product": map[string]any{"type": "string", "enum": scanChannelEnum(), "description": "扫码渠道。多渠道链接按同一微信归组；单渠道更新切换需 confirm_switch。"}, "confirm_switch": map[string]any{"type": "boolean"}})),
+					jsonOptionalRequestBody(objectSchema(nil, map[string]any{"product": map[string]any{"type": "string", "enum": scanChannelEnum(), "description": "扫码渠道。多渠道链接按同一微信归组；单渠道更新切换需 confirm_switch。"}, "confirm_switch": map[string]any{"type": "boolean"}, "region": refSchema("LinkScanRegion")})),
 					defaulted(map[string]any{"200": jsonResponse("二维码会话。", refSchema("QRCreateResponse"))}),
 				),
 			},
@@ -212,7 +212,13 @@ func newOpenAPISpec() map[string]any {
 			},
 			"/account-link/{token}/meta": map[string]any{
 				"get": openAPIOperation([]string{"account-links"}, "读取授权链接权限和已保存渠道", []map[string]any{pathStringParam("token", "授权链接令牌。")}, nil,
-					defaulted(map[string]any{"200": jsonResponse("渠道、有效期、allow_multi_channel 和 completed_channels；不返回凭据或 unionid。", freeFormObjectSchema("链接元数据。"))})),
+					defaulted(map[string]any{"200": jsonResponse("渠道、有效期、多渠道授权进度及 regional_proxy 可用性。", freeFormObjectSchema("链接元数据。"))})),
+			},
+			"/account-link/{token}/regions": map[string]any{
+				"get": openAPIOperation([]string{"account-links"}, "读取授权链接的省市选项", []map[string]any{pathStringParam("token", "授权链接令牌。"), queryStringParam("province", "指定六位省份编码时返回该省城市。", false)}, nil,
+					defaulted(map[string]any{"200": jsonResponse("可选地区。", arraySchema(objectSchema([]string{"code", "name"}, map[string]any{"code": map[string]any{"type": "string"}, "name": map[string]any{"type": "string"}})))})),
+				"post": openAPIOperation([]string{"account-links"}, "按手机定位或访问者公网 IP 推荐省市", []map[string]any{pathStringParam("token", "授权链接令牌。")}, jsonOptionalRequestBody(refSchema("ProxyLocationRequest")),
+					defaulted(map[string]any{"200": jsonResponse("可供扫码人确认或纠正的推荐地区。", refSchema("ProxyLocationResponse"))})),
 			},
 			"/account-link/{token}/finish": map[string]any{
 				"post": openAPIOperation([]string{"account-links"}, "结束多渠道授权并关闭链接", []map[string]any{pathStringParam("token", "授权链接令牌。")}, nil,
@@ -344,6 +350,10 @@ func newOpenAPISpec() map[string]any {
 				"post": openAPIOperation([]string{"proxy-profiles"}, "根据手机定位或公网 IP 推荐代理地区", nil,
 					jsonOptionalRequestBody(refSchema("ProxyLocationRequest")),
 					defaulted(map[string]any{"200": jsonResponse("匹配到供应商省市编码的推荐地区，仅用于预填。", refSchema("ProxyLocationResponse"))})),
+			},
+			"/api/proxy-location/check": map[string]any{
+				"get": openAPIOperation([]string{"proxy-profiles"}, "对比访问端与部署机器公网 IP 地区，判断是否需要提醒配置代理", nil, nil,
+					defaulted(map[string]any{"200": jsonResponse("是否跨地区及脱敏后的双方地区信息。", freeFormObjectSchema("跨地区检测结果。"))})),
 			},
 			"/api/qinglong/status": map[string]any{
 				"get": openAPIOperation(
@@ -620,7 +630,7 @@ func newOpenAPISpec() map[string]any {
 					"upstream_errors": arraySchema(refSchema("UpstreamDiagnostic")),
 				}),
 				"UpstreamDiagnostic": objectSchema([]string{"stage", "upstream_code"}, map[string]any{
-					"stage":         map[string]any{"type": "string", "enum": []string{"shortlink_application", "shortlink_transport", "manual_auth", "native_autoauth_transport", "native_autoauth_application", "native_autoauth_business", "jslogin_business", "jslogin_result", "h5_oauth_business", "login_buffer", "refresh_token", "check_login"}},
+					"stage":         map[string]any{"type": "string", "enum": []string{"shortlink_application", "shortlink_transport", "manual_auth", "native_autoauth_transport", "native_autoauth_application", "native_autoauth_business", "wx_login_transfer", "jslogin_business", "jslogin_result", "h5_oauth_business", "login_buffer", "refresh_token", "check_login"}},
 					"upstream_code": map[string]any{"type": "integer", "description": "已解析的业务拒绝码。"},
 					"wechat_code":   map[string]any{"type": "integer", "description": "业务消息中明确提供的已知微信拒绝码；不能从请求标识或网络错误猜测。"},
 				}),
@@ -639,6 +649,7 @@ func newOpenAPISpec() map[string]any {
 					"remark": map[string]any{"type": "string", "maxLength": 80},
 				}),
 				"ProxySpec": objectSchema(nil, map[string]any{
+					"scan_only":             map[string]any{"type": "boolean", "description": "仅授权时使用代理，新增和更新成功后保存为服务器直连。"},
 					"protocol_proxy_mode":   map[string]any{"type": "string", "enum": []string{"account", "direct"}, "description": "新账号小程序调用出口，默认跟随账号连接模式；已有账号重扫保留原设置。"},
 					"product":               map[string]any{"type": "string", "enum": scanChannelEnum(), "description": "扫码渠道；省略时使用个人或系统默认。"},
 					"mode":                  map[string]any{"type": "string", "enum": []string{"direct", "static", "api"}, "default": "direct"},
@@ -659,9 +670,9 @@ func newOpenAPISpec() map[string]any {
 					"static_proxy":          map[string]any{"type": "string"},
 					"api_url":               map[string]any{"type": "string", "format": "uri"},
 					"provider_profile_id":   nullableInt64Schema(),
-					"region_code":           map[string]any{"type": "string"},
-					"region_province":       map[string]any{"type": "string"},
-					"region_city":           map[string]any{"type": "string"},
+					"region_code":           map[string]any{"type": "string", "description": "品赞配置档的地区编码。自定义提取链接使用 URL 自带的参数。"},
+					"region_province":       map[string]any{"type": "string", "description": "供应商配置档的省份。"},
+					"region_city":           map[string]any{"type": "string", "description": "供应商配置档的城市。"},
 					"refresh_ahead_minutes": map[string]any{"type": "integer", "minimum": 5, "maximum": 90, "default": 5},
 				}),
 				"AccountProxyTestRequest": objectSchema(nil, map[string]any{
@@ -718,22 +729,27 @@ func newOpenAPISpec() map[string]any {
 					"latitude":  map[string]any{"type": "number", "format": "double", "minimum": -90, "maximum": 90},
 					"longitude": map[string]any{"type": "number", "format": "double", "minimum": -180, "maximum": 180},
 				}),
+				"LinkScanRegion": objectSchema([]string{"province_code", "city_code"}, map[string]any{
+					"province_code": map[string]any{"type": "string", "pattern": "^[0-9]{6}$"},
+					"city_code":     map[string]any{"type": "string", "pattern": "^[0-9]{6}$"},
+				}),
 				"ProxyLocationResponse": objectSchema([]string{"province", "source", "matched"}, map[string]any{
 					"province":      map[string]any{"type": "string", "example": "山东省"},
 					"city":          map[string]any{"type": "string", "example": "济南市"},
-					"source":        map[string]any{"type": "string", "enum": []string{"browser_geolocation", "client_public_ip", "server_public_ip"}},
+					"source":        map[string]any{"type": "string", "enum": []string{"browser_geolocation", "client_public_ip"}},
 					"ip":            map[string]any{"type": "string"},
 					"province_code": map[string]any{"type": "string", "example": "370000"},
 					"city_code":     map[string]any{"type": "string", "example": "370100"},
 					"matched":       map[string]any{"type": "boolean"},
 				}),
 				"AccountProxyTestResponse": objectSchema([]string{"resolved", "proxy"}, map[string]any{
-					"resolved":    map[string]any{"type": "boolean"},
-					"proxy":       map[string]any{"type": "string", "description": "不含账号密码的代理入口地址。"},
-					"exit_ip":     map[string]any{"type": "string", "description": "通过代理探测到的实际出口 IP。"},
-					"exit_region": map[string]any{"type": "string", "description": "实际出口省份或地区。"},
-					"exit_city":   map[string]any{"type": "string", "description": "实际出口城市。"},
-					"probe_error": map[string]any{"type": "string", "description": "代理已提取但出口探测失败时的提示。"},
+					"region_warning": map[string]any{"type": "string", "description": "自定义提取链接收到单独的地区参数时，提示这些参数未写入 URL。"},
+					"resolved":       map[string]any{"type": "boolean"},
+					"proxy":          map[string]any{"type": "string", "description": "不含账号密码的代理入口地址。"},
+					"exit_ip":        map[string]any{"type": "string", "description": "通过代理探测到的实际出口 IP。"},
+					"exit_region":    map[string]any{"type": "string", "description": "实际出口省份或地区。"},
+					"exit_city":      map[string]any{"type": "string", "description": "实际出口城市。"},
+					"probe_error":    map[string]any{"type": "string", "description": "代理已提取但出口探测失败时的提示。"},
 				}),
 				"RefreshResponse": oneOfSchema(
 					refSchema("RefreshResult"),
@@ -849,14 +865,14 @@ func newOpenAPISpec() map[string]any {
 					"log_key": map[string]any{"type": "string"},
 				}),
 				"PushSetting": objectSchema([]string{"channel", "token_configured", "topic_configured"}, map[string]any{
-					"channel":          map[string]any{"type": "string", "enum": []string{"none", "serverchan", "pushplus", "qywx"}},
+					"channel":          map[string]any{"type": "string", "enum": []string{"none", "serverchan", "pushplus", "qywx", "webhook"}},
 					"token_configured": map[string]any{"type": "boolean"},
 					"topic_configured": map[string]any{"type": "boolean"},
 				}),
 				"PushSettingRequest": objectSchema([]string{"ref", "channel"}, map[string]any{
 					"ref":     map[string]any{"type": "string"},
-					"channel": map[string]any{"type": "string", "enum": []string{"none", "serverchan", "pushplus", "qywx"}},
-					"token":   map[string]any{"type": "string", "writeOnly": true, "description": "留空时保留已配置密钥。"},
+					"channel": map[string]any{"type": "string", "enum": []string{"none", "serverchan", "pushplus", "qywx", "webhook"}},
+					"token":   map[string]any{"type": "string", "writeOnly": true, "description": "留空时保留已配置密钥或 Webhook 地址。"},
 					"topic":   nullableStringSchema("PushPlus 群组编码。"),
 				}),
 			},

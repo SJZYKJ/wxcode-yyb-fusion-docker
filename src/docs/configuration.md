@@ -1,6 +1,6 @@
 # 配置与账号安全
 
-本文集中说明 wxcode-YYB 的运行配置、网页登录与数据安全。基础部署步骤见[根 README](../README.md)。
+本文集中说明 YYB Go Enhanced 的运行配置、网页登录与数据安全。基础部署步骤见[根 README](../README.md)。
 
 ## 配置方式
 
@@ -73,7 +73,7 @@ YYB_ADMIN_PASSWORD=请替换为强密码
 未预设管理员时，第一个完成注册的用户自动成为管理员，之后注册的用户默认为普通用户。
 
 - 普通用户可以管理本人微信账号、代理、授权链接、推送和账号级脚本任务。
-- 管理员可以管理全部账号、用户、面板连接和全量同步。
+- 管理员可以管理全部账号、用户、面板连接、全量同步和系统维护。
 - 修改密码会注销该用户的其他会话；管理员重置密码或停用用户会注销其全部会话。
 - 管理员可在控制台关闭公开注册。
 
@@ -152,6 +152,8 @@ Authorization: Bearer <token>
 
 未设置时保留旧版兼容行为，因此更应把接口限制在可信内网、VPN 或受控反向代理后。
 
+v0.3.18 起，`/openapi.json`、`/docs` 和 Swagger 页面资源仅在网页登录后可访问。未登录、会话失效，或未启用网页登录时返回 404。使用反代或 CDN 的部署，应清除旧版本文档缓存并保留登录 Cookie 与 `Cache-Control: no-store`。协议接口仍单独校验协议令牌。排查异常请求时，访问日志记录路由模板与 HTTP 状态，反代部署请结合反代日志确认来源。
+
 ### 控制面集成令牌
 
 `YYB_INTEGRATION_TOKEN` 用于可信控制面调用集成接口，与网页登录密码、面板 Client Secret 和协议接口令牌不是同一种凭据：
@@ -170,15 +172,22 @@ YYB_ACCOUNT_LINK_KEY=请生成随机长字符串
 
 该密钥用于加密保存授权短链接的历史 URL。生产环境应显式设置，并在升级、迁移和恢复时保持不变。更换密钥后，旧记录可能无法解密。
 
-## 面板账号引用方式
+## 面板变量名、对外服务地址与账号引用方式
 
-默认使用数字账号 ID 写入面板 `YYB_SERVER`。如果账号可能删除或重排，可改用稳定的 OpenID：
+默认以变量名 `YYB_SERVER` 和数字账号 ID 同步到自动化面板。如需要将变量名修改为自定义的环境变量，或使脚本访问反代域名/指定公网端口而非容器内网地址，可通过环境变量预设默认值，或在控制台 **「面板连接设置」** 中在线修改并即时热生效（写入 SQLite `app_settings`，清空保存可恢复环境变量默认值）：
+
+```dotenv
+YYB_QINGLONG_SERVER=1.2.3.4:8001       # 对外服务地址，兼容别名 YYB_QINGLONG_SERVER_FORMAT，默认 yyb-go:8000
+YYB_QINGLONG_SERVER_ENV=YYB_SERVER_PROD # 自定义面板环境变量名，默认 YYB_SERVER
+```
+
+如果账号可能删除或重排，也可将引用标识改为稳定的 OpenID：
 
 ```dotenv
 YYB_QINGLONG_REF_MODE=openid
 ```
 
-可选值为 `id` 或 `openid`。旧变量 `YYB_ACCOUNT_REF_MODE` 继续兼容。切换后应在控制台重新同步 `YYB_SERVER`，已有脚本环境变量不会凭空改写。
+可选值为 `id` 或 `openid`。旧变量 `YYB_ACCOUNT_REF_MODE` 继续兼容。切换变量名或对外地址后，已通过「账号运行管理」托管的定时任务会自动刷新；全量/单账号同步与删除清理也会统一操作当前配置的变量名。切换引用方式（`id` / `openid`）后应在控制台重新同步一次全量变量。
 
 ## 本机微信快速授权
 
@@ -188,14 +197,29 @@ YYB_QINGLONG_REF_MODE=openid
 YYB_ENABLE_PC_LOGIN=false
 ```
 
-在已验证的 Windows 桌面微信环境中可改为 `true`。浏览器会尝试连接 `https://localhost.weixin.qq.com`，由本机微信完成确认，再把一次性回调交给 wxcode-YYB。
+设为 `true` 仅显示实验性的快速登录入口。选中快速登录后，浏览器尝试连接 `https://localhost.weixin.qq.com`。电脑微信确认与 YYB 保存账号是两个步骤，只有服务端成功换票并保存账号才算完成。
 
 限制如下：
 
 - 本机微信必须已登录且未锁定。
 - 浏览器和企业安全策略必须允许访问微信本地服务。
-- 微信版本或 OAuth Cookie 会话不兼容时会自动回退到手机扫码。
+- 检测失败时可手动切换到扫码登录。浏览器读不到本机微信状态不代表微信已退出登录。
+- 应用宝扫码和快速登录共用授权回调。若上游拒绝回调或未返回必要 Cookie，接口返回 422，`data.retryable=false`。此时切换登录方式不能保证解决问题，不要反复提交原授权。
+- [微信网站应用登录](https://developers.weixin.qq.com/doc/oplatform/Website_App/WeChat_Login/Wechat_Login.html)的快速登录结果返回到审核登记的应用回调地址。仅打开官方登录页面不会把应用宝的登录结果传给本服务。
 - 该流程仍需要用户确认，不提供无交互的静默登录。
+
+## 订阅心跳配置（v0.3.23 起）
+
+应用宝与手游助手渠道为每个账号维护独立的设备标识及后台订阅心跳连接，开箱可用，无需额外手工配置设备标识。可通过以下参数或管理员设置页「运行参数」调整心跳周期与超时（越界值自动夹到允许范围）：
+
+```dotenv
+# 订阅心跳间隔，默认 300s，允许 10s~300s
+YYB_APPSTORE_PING_INTERVAL=300s
+# 心跳响应超时，默认 15s，允许 3s~120s
+YYB_APPSTORE_PING_TIMEOUT=15s
+# 可选：自定义应用宝渠道设备 qimei36（留空使用内置默认值）
+# YYB_APPSTORE_QIMEI36=
+```
 
 ## 协议设备标识（v0.2.58 起）
 
@@ -218,11 +242,19 @@ YYB_NOTIFY_TOPIC=
 YYB_NOTIFY_ACCOUNT_PUSH=true
 ```
 
-- `YYB_NOTIFY_CHANNEL`：`serverchan`（Server酱，支持 Server酱³ 的 `sctp` 开头 SendKey）、`pushplus` 或 `qywx`（企业微信群机器人 key）；留空关闭管理员渠道。设置了渠道却没有 token、或渠道名无效时启动报错。
+- `YYB_NOTIFY_CHANNEL`：`serverchan`（Server酱，支持 Server酱³ 的 `sctp` 开头 SendKey）、`pushplus`、`qywx`（企业微信群机器人 key）或 `webhook`（通用 `http://` / `https://` Webhook 地址）；留空关闭管理员渠道。设置了渠道却没有 token（或 `webhook` URL 格式无效）、或渠道名无效时启动报错。
 - `YYB_NOTIFY_TOPIC`：仅 PushPlus 群组编码使用。
-- `YYB_NOTIFY_ACCOUNT_PUSH`：默认 `true`，账号已在面板配置脚本推送渠道时，也推送到该账号自己的渠道，多用户部署可以通知到账号主人；设为 `false` 只推送到管理员渠道。令牌仍保存在面板环境变量中，仅在发送时读取。
+- `YYB_NOTIFY_ACCOUNT_PUSH`：默认 `true`，账号已在面板配置脚本推送渠道时，也推送到该账号自己的渠道，多用户部署可以通知到账号主人；设为 `false` 只推送到管理员渠道。令牌仍保存在面板环境变量中，仅在发送时读取。`/runs` 账号独立推送同样支持 `webhook`：地址保存在账号专属 `YYB_RUN_ACCOUNT_<id>_WEBHOOK_URL` 环境变量中，并向托管任务导出 `WEBHOOK_URL`、`WEBHOOK_METHOD='POST'`、`WEBHOOK_CONTENT_TYPE='application/json'`、`WEBHOOK_BODY='{"title":"$title","content":"$content"}'`；通过 `webhook` 发送掉线通知时以 JSON POST 提交 `{"title", "content", "text"}` 并接受 `2xx` 响应（若响应 JSON 包含非 `0` 的 `errcode`/`errno` 或非 `0`/`200` 的 `code` 仍视为拒收）。
 
 推送内容只含账号编号、备注 / 昵称、渠道、状态、时间和数字诊断码，不含 OpenID、凭据或 token。发送是异步的，不阻塞续期和协议请求；结果记录在“运行日志”的 `account.notified` / `account.notify_failed`。
+
+## 强制 IPv4 拨号（v0.3.15 起）
+
+```dotenv
+YYB_FORCE_IPV4=false
+```
+
+默认关闭（沿用系统 `tcp` 双栈协商）。在仅配置私有 IPv6 或 NAT64 网络不稳定的容器/云手机环境中，可将 `YYB_FORCE_IPV4` 设为 `true`（或 `1`、`yes`、`on`），使直连协议拨号（TCP / 代理握手底层拨号）、扫码/OAuth 直连 HTTP 客户端及动态代理提取优先使用 IPv4（`tcp4`）；目标主机为显式 IPv6 字面量时保持双栈拨号不受影响。
 
 ## 取码熔断（v0.2.59 起）
 
@@ -308,5 +340,7 @@ data/qr
 镜像或二进制回滚不等于数据库回滚。跨版本恢复时，应同时核对程序版本和数据备份时间。
 
 ## 运行参数面板（v0.2.78）
+
+管理员可在「个人设置 → 运行参数」调整「单账号单小程序取码上限」。默认每个账号与 AppID 的组合在滚动 10 分钟内最多取码 10 次。上限可设为 0–1000，填 `0` 关闭这项次数限制。设置写入数据库，即时生效，重启后保留。触发时返回 `429`、`Retry-After` 和 `data.code_burst_limited: true`。协议错误熔断与取码最小间隔各自独立执行。
 
 取码限速、登录预算、新鲜会话窗口与动态黑名单开关/阈值可以在面板「个人设置 → 运行参数」（管理员）在线调整，也可以继续用环境变量或数据库旁的 `tuning.json`。三者的优先级：`tuning.json`（面板保存即写它，1 秒内生效并保留到重启之后）> 环境变量默认值；「恢复 env 默认」按钮删除 tuning 文件。动态黑名单的热开关与阈值不写入 tuning 文件，重启后回到 env 配置。仍需环境变量/重启的配置（密钥、鉴权数据库、监听地址、通知渠道等）不在面板范围内。

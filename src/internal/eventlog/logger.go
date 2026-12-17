@@ -37,6 +37,7 @@ var catalog = map[string]definition{
 	"protocol.circuit_open":      {"protocol", "warn", "已熔断，暂停向上游重复请求"},
 	"protocol.circuit_deferred":  {"protocol", "debug", "请求处于熔断期，未发往上游"},
 	"protocol.paced":             {"protocol", "info", "取码限速：部分请求已排队或被暂缓"},
+	"protocol.burst_limited":     {"protocol", "warn", "取码频率触发保护：同一账号同一小程序短时取码过多"},
 	"protocol.appid_denied":      {"protocol", "warn", "取码已拒绝：网站应用 AppID，未发往上游"},
 	"fleet.failover":             {"protocol", "info", "编队转移：该成员上游推回，请求交给下一成员"},
 	"protocol.login_limited":     {"protocol", "warn", "重新登录次数已达上限，部分请求未再恢复会话"},
@@ -48,6 +49,8 @@ var catalog = map[string]definition{
 	"protocol.native_incomplete": {"protocol", "warn", "密钥已保存，传输状态尚未恢复"},
 	"keepalive.failed":           {"keepalive", "error", "后台凭据续期失败"},
 	"keepalive.renewed":          {"keepalive", "info", "后台凭据续期完成"},
+	"keepalive.native_failed":    {"keepalive", "error", "后台原生会话续期失败"},
+	"keepalive.native_renewed":   {"keepalive", "info", "后台原生会话续期完成"},
 	"account.expired":            {"account", "warn", "账号授权失效，需重新扫码"},
 	"account.scanned":            {"account", "info", "扫码授权已保存"},
 	"account.session_prepared":   {"account", "info", "扫码协议会话已建立并保存，长期恢复仍待验证"},
@@ -162,7 +165,7 @@ func safeOperation(op string) bool {
 
 func safeStage(stage string) bool {
 	switch stage {
-	case "refresh_token", "check_login", "login_buffer", "manual_auth", "native_autoauth_transport", "native_autoauth_application", "native_autoauth_business", "shortlink_transport", "shortlink_application", "jslogin_business", "jslogin_result", "h5_oauth_business", "pcmgr_login_buffer", "pcmgr_key_renewal", "circuit_target", "circuit_session":
+	case "refresh_token", "check_login", "login_buffer", "manual_auth", "native_autoauth_transport", "native_autoauth_application", "native_autoauth_business", "shortlink_transport", "shortlink_application", "wx_login_transfer", "jslogin_business", "jslogin_result", "h5_oauth_business", "pcmgr_login_buffer", "pcmgr_key_renewal", "circuit_target", "circuit_session":
 		return true
 	}
 	return false

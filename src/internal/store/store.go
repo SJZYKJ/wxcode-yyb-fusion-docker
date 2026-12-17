@@ -142,6 +142,7 @@ CREATE TABLE IF NOT EXISTS account_links (
     target_product TEXT    NOT NULL DEFAULT '',
     switch_confirmed INTEGER NOT NULL DEFAULT 0,
     allow_multi_channel INTEGER NOT NULL DEFAULT 0,
+    scan_proxy_profile_id INTEGER,
     multi_primary_id INTEGER REFERENCES wechat_accounts(id) ON DELETE CASCADE,
     expires_at      INTEGER NOT NULL,
     used_at         INTEGER,
@@ -188,6 +189,13 @@ type WechatAccount struct {
 	credentialJSON sql.NullString
 }
 
+type AccountHeartbeat struct {
+	Connected       bool  `json:"connected"`
+	IntervalSeconds int64 `json:"interval_seconds"`
+	LastPingAt      int64 `json:"last_ping_at,omitempty"`
+	NextPingAt      int64 `json:"next_ping_at,omitempty"`
+}
+
 type AccountPublic struct {
 	ScanProduct            string  `json:"scan_product"`
 	FleetPrimaryID         *int64  `json:"fleet_primary_id"`
@@ -203,11 +211,12 @@ type AccountPublic struct {
 	CredentialExpiresAt    *int64  `json:"credential_expires_at,omitempty"`
 	CredentialExpiresIn    int64   `json:"credential_expires_in,omitempty"`
 	// APIShared 下游定制：脚本可读开关，控制台账号列表据此渲染开关。
-	APIShared         bool   `json:"api_shared"`
-	RescanRecommended bool   `json:"rescan_recommended"`
-	LastCheckedAt     *int64 `json:"last_checked_at"`
-	CreatedAt         int64  `json:"created_at"`
-	UpdatedAt         int64  `json:"updated_at"`
+	APIShared         bool              `json:"api_shared"`
+	RescanRecommended bool              `json:"rescan_recommended"`
+	Heartbeat         *AccountHeartbeat `json:"heartbeat,omitempty"`
+	LastCheckedAt     *int64            `json:"last_checked_at"`
+	CreatedAt         int64             `json:"created_at"`
+	UpdatedAt         int64             `json:"updated_at"`
 }
 
 type SessionRow struct {
@@ -296,6 +305,7 @@ func migrateAccountLinks(ctx context.Context, db *sql.DB) error {
 		{"target_product", "TEXT NOT NULL DEFAULT ''"},
 		{"switch_confirmed", "INTEGER NOT NULL DEFAULT 0"},
 		{"allow_multi_channel", "INTEGER NOT NULL DEFAULT 0"},
+		{"scan_proxy_profile_id", "INTEGER"},
 		{"multi_primary_id", "INTEGER REFERENCES wechat_accounts(id) ON DELETE CASCADE"},
 	} {
 		exists, err := sqliteColumnExists(ctx, db, "account_links", column.name)
@@ -495,7 +505,7 @@ func sqliteColumnExists(ctx context.Context, db *sql.DB, table, wanted string) (
 	return false, rows.Err()
 }
 
-func (db *DB) UpsertAccount(ctx context.Context, openid, loginBuffer string, alias, nickname, avatar *string, userInfo map[string]any, credentials map[string]any, status *string) (*WechatAccount, error) {
+func (db *DB) UpsertAccount(ctx context.Context, openid, loginBuffer string, alias, nickname, avatar *string, userInfo map[string]any, credentials map[string]any, status *string, scanOnlyProxy ...bool) (*WechatAccount, error) {
 	openid = strings.TrimSpace(openid)
 	if openid == "" {
 		return nil, errors.New("openid is required")
@@ -567,6 +577,7 @@ func (db *DB) UpsertAccount(ctx context.Context, openid, loginBuffer string, ali
 			return nil, queryErr
 		}
 		_ = rows.Close()
+		existingID = nextID
 		_, err = tx.ExecContext(ctx,
 			`INSERT INTO wechat_accounts
 			(id, openid, login_buffer, alias, nickname, avatar, user_info, credentials, status, created_at, updated_at)
@@ -579,6 +590,11 @@ func (db *DB) UpsertAccount(ctx context.Context, openid, loginBuffer string, ali
 	}
 	if err != nil {
 		return nil, err
+	}
+	if len(scanOnlyProxy) > 0 && scanOnlyProxy[0] {
+		if err = setDirectScanEgress(ctx, tx, existingID, now); err != nil {
+			return nil, err
+		}
 	}
 	if err = tx.Commit(); err != nil {
 		return nil, err

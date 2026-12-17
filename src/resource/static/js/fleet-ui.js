@@ -77,7 +77,7 @@
       <span class="fleet-member-actions">
         ${pending ? '<button type="button" class="btn small" data-confirm-status="alive">仍有效</button><button type="button" class="btn small danger" data-confirm-status="expired">已失效</button>' : ''}
         <button type="button" class="btn secondary" data-update-account aria-label="更新 ID ${member.id} 的扫码">更新</button>
-        <a class="btn" href="/proxies?ref=${encodeURIComponent(member.id)}" aria-label="管理 ID ${member.id} 的代理">代理</a>
+        <a class="btn secondary" href="/proxies?ref=${encodeURIComponent(member.id)}" aria-label="管理 ID ${member.id} 的代理">代理</a>
         ${isPrimary ? '' : `<button type="button" class="btn secondary" data-leave-fleet aria-label="把 ID ${member.id} 移出多渠道账号">移出</button>`}
       </span>
       ${lifecycleMarkup(member)}
@@ -148,7 +148,7 @@
         ${attention(group)}
         <button type="button" class="fleet-expand" aria-expanded="${expanded}" aria-controls="${panelId}">渠道详情<svg viewBox="0 0 16 16" aria-hidden="true"><path d="m4 6 4 4 4-4"/></svg></button>
       </span>
-      <span class="account-row-actions"><a class="btn secondary" href="/scan?ref=${encodeURIComponent(primary.id)}" aria-label="给 ${escapeHTML(name)} 补扫或重扫渠道">多渠道扫码</a><a class="btn" href="/proxies?ref=${encodeURIComponent(primary.id)}" aria-label="管理 ${escapeHTML(name)} 的代理">代理</a></span>
+      <span class="account-row-actions"><a class="btn secondary" href="/scan?ref=${encodeURIComponent(primary.id)}" aria-label="给 ${escapeHTML(name)} 补扫或重扫渠道">多渠道扫码</a><a class="btn secondary" href="/proxies?ref=${encodeURIComponent(primary.id)}" aria-label="管理 ${escapeHTML(name)} 的代理">代理</a></span>
       <div class="fleet-members" id="${panelId}"${expanded ? '' : ' hidden'}>
         ${members.map(member => memberMarkup(group, member)).join('')}
         <div class="fleet-foot"><button type="button" class="btn secondary" data-dissolve-fleet>拆分多渠道账号</button></div>
@@ -267,7 +267,8 @@
     }
     if ((reply.results || []).some(result => result.bound)) {
       const bound = reply.results.filter(result => result.bound).map(result => result.id);
-      box.append(node('p', 'link-dialog-footnote', `合并完成。面板（YYB_SERVER）只需要保留主账号 ID ${primary}；成员 ID ${idList(bound)} 如果之前加进过面板，可以手动移除，否则脚本会按每个 ID 各跑一遍。`));
+      const envName = (typeof state !== 'undefined' && state.panelEnvName) || 'YYB_SERVER';
+      box.append(node('p', 'link-dialog-footnote', `合并完成。面板（${envName}）只需要保留主账号 ID ${primary}（已配置自动同步时会收敛并清理子成员 ID ${idList(bound)}，否则脚本会按每个 ID 各跑一遍）；“账号运行管理”页面也已只显示主账号。`));
     }
   }
 
@@ -321,7 +322,7 @@
     select.replaceChildren(...scanChannels().map(channel => {
       const option = document.createElement('option');
       option.value = channel.id;
-      option.textContent = channel.name;
+      option.textContent = channel.description ? `${channel.name} · ${channel.description}` : channel.name;
       return option;
     }));
     if ([...select.options].some(option => option.value === current)) select.value = current;

@@ -29,7 +29,9 @@ const authSessionKey authContextKey = "session"
 
 func (a *App) requireBrowserSession() gin.HandlerFunc {
 	return func(c *gin.Context) {
-		if a.auth == nil {
+		// Let unmatched routes reach the JSON 404 handler instead of masking
+		// a misspelled endpoint with a login redirect or an auth error.
+		if a.auth == nil || c.FullPath() == "" {
 			c.Next()
 			return
 		}
@@ -52,6 +54,18 @@ func (a *App) requireBrowserSession() gin.HandlerFunc {
 		}
 		next := c.Request.URL.RequestURI()
 		http.Redirect(c.Writer, c.Request, "/login?next="+url.QueryEscape(next), http.StatusSeeOther)
+		c.Abort()
+	}
+}
+
+func (a *App) requireDocumentationSession() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		c.Header("Cache-Control", "no-store")
+		if a.browserUser(c.Request) != nil {
+			c.Next()
+			return
+		}
+		writeError(c.Writer, http.StatusNotFound, "not found")
 		c.Abort()
 	}
 }

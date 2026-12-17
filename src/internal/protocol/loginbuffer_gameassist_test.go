@@ -11,24 +11,27 @@ import (
 	"time"
 )
 
-// GameAssist shares the YYB login-buffer request path end to end; only the
-// provider marker differs, so the gateway sees the identical pc_yyb_auth call.
+// GameAssist exchanges login_buffer via /v3/syzs_get_wx_login_buffer_auth
+// under syzslogin_auth with user_type=1 and camelCase extInfo.listS payloads.
 func TestFetchLoginBufferAcceptsGameAssistProvider(t *testing.T) {
 	client := NewLoginBufferClientWithHTTPClient(&http.Client{Transport: loginBufferRoundTripFunc(func(req *http.Request) (*http.Response, error) {
-		if req.URL.String() != loginBufferURL {
+		if req.URL.String() != syzsLoginBufferURL {
 			t.Fatalf("unexpected endpoint: %s", req.URL)
 		}
-		if req.Header.Get("Ual-Access-Businessid") != loginBusinessID {
-			t.Fatal("expected pc_yyb_auth business header")
+		if req.Header.Get("Ual-Access-Businessid") != syzsAuthBusinessID {
+			t.Fatal("expected syzslogin_auth business header")
 		}
 		body, _ := io.ReadAll(req.Body)
-		if want := sign(string(body), req.Header.Get("Ual-Access-Nonce"), req.Header.Get("Ual-Access-Timestamp"), loginAccessKey); req.Header.Get("Ual-Access-Signature") != want {
+		if want := sign(string(body), req.Header.Get("Ual-Access-Nonce"), req.Header.Get("Ual-Access-Timestamp"), syzsAuthAccessKey); req.Header.Get("Ual-Access-Signature") != want {
 			t.Fatal("signature mismatch")
+		}
+		if !strings.Contains(string(body), `"user_type":{"value":[1]}`) {
+			t.Fatalf("expected user_type=1 in payload: %s", string(body))
 		}
 		if cookie := req.Header.Get("Cookie"); cookie != "openid=o-ga; accesstoken=1_ga; refreshtoken=1_gar" {
 			t.Fatalf("unexpected cookie header: %s", cookie)
 		}
-		return credentialTestResponse(`{"code":0,"ext_info":{"list_s":{"login_buffer":{"value":["CgUIARICGhoEMTIzNA=="]}}}}`), nil
+		return credentialTestResponse(`{"code":0,"extInfo":{"listS":{"login_buffer":{"value":["CgUIARICGhoEMTIzNA=="]}}}}`), nil
 	})}, time.Second)
 	creds := LoginBufferCredentials{Provider: "gameassist", OpenID: "o-ga", AccessToken: "1_ga", RefreshToken: "1_gar"}
 	buffer, err := client.FetchLoginBuffer(context.Background(), creds)
@@ -54,7 +57,7 @@ func (g *syzsGateway) RoundTrip(req *http.Request) (*http.Response, error) {
 		g.t.Fatalf("%s sent business %q, want %q", req.URL, got, syzsBusinessID)
 	}
 	body, _ := io.ReadAll(req.Body)
-	if want := sign(string(body), req.Header.Get("Ual-Access-Nonce"), req.Header.Get("Ual-Access-Timestamp"), ""); req.Header.Get("Ual-Access-Signature") != want {
+	if want := sign(string(body), req.Header.Get("Ual-Access-Nonce"), req.Header.Get("Ual-Access-Timestamp"), syzsAccessKey); req.Header.Get("Ual-Access-Signature") != want {
 		g.t.Fatalf("%s signature mismatch", req.URL)
 	}
 	var sent struct {
@@ -176,6 +179,53 @@ func TestCheckLoginGameAssistUsesSyzsRoute(t *testing.T) {
 	}
 }
 
+// Check-login probes returning unchanged tokens must preserve the existing
+// expiry schedule so keepalive continues retrying refresh before expiration.
+func TestRefreshCredentialsGameAssistCheckLoginDoesNotMoveExpiry(t *testing.T) {
+	gw := &syzsGateway{t: t, reply: map[string]string{
+		syzsRefreshURL:    `{"code":-109,"msg":"RefreshToken upstream request failed, login type WX","userInfo":null,"extInfo":null}`,
+		syzsCheckLoginURL: `{"code":0,"msg":"","userInfo":{"openId":"o-ga","accessToken":"1_ga","refreshToken":"1_gar","loginType":"WX","expiresIn":"7200"},"extInfo":null}`,
+	}}
+	client := NewLoginBufferClientWithHTTPClient(&http.Client{Transport: gw}, time.Second)
+	creds := gameAssistCreds()
+	creds.ExpiresAt = time.Now().Unix() + 240
+	creds.ExpiresIn = 7200
+	creds.ExpirySource = "upstream"
+	checked, err := client.RefreshCredentials(context.Background(), creds)
+	if err != nil {
+		t.Fatalf("check-login confirmation failed: %v", err)
+	}
+	if len(gw.calls) != 2 || gw.calls[0] != syzsRefreshURL || gw.calls[1] != syzsCheckLoginURL {
+		t.Fatalf("expected refresh then check-login, calls = %v", gw.calls)
+	}
+	if checked.ExpiresAt != creds.ExpiresAt || checked.ExpiresIn != creds.ExpiresIn || checked.ExpirySource != creds.ExpirySource {
+		t.Fatalf("check-login moved the schedule: got %+v, want expiry %d", checked, creds.ExpiresAt)
+	}
+	if checked.AccessToken != creds.AccessToken || checked.RefreshToken != creds.RefreshToken {
+		t.Fatalf("tokens changed unexpectedly: %+v", checked)
+	}
+}
+
+// A check-login that really rotated the token is a renewal and takes the
+// lifetime returned with it.
+func TestRefreshCredentialsGameAssistCheckLoginRotationCountsAsRenewal(t *testing.T) {
+	gw := &syzsGateway{t: t, reply: map[string]string{
+		syzsRefreshURL:    `{"code":-109,"msg":"RC_PARAMS_INVALID","userInfo":null,"extInfo":null}`,
+		syzsCheckLoginURL: `{"code":0,"msg":"","userInfo":{"openId":"o-ga","accessToken":"1_checked","refreshToken":"1_gar","expiresIn":7200},"extInfo":null}`,
+	}}
+	client := NewLoginBufferClientWithHTTPClient(&http.Client{Transport: gw}, time.Second)
+	creds := gameAssistCreds()
+	creds.ExpiresAt = time.Now().Unix() + 240
+	before := time.Now().Unix()
+	checked, err := client.RefreshCredentials(context.Background(), creds)
+	if err != nil || checked.AccessToken != "1_checked" {
+		t.Fatalf("check-login rotation = %+v, %v", checked, err)
+	}
+	if checked.ExpiresAt < before+7200 || checked.ExpiresAt > time.Now().Unix()+7200 {
+		t.Fatalf("rotated expiry %d is not now + 7200", checked.ExpiresAt)
+	}
+}
+
 func TestRefreshCredentialsAppStoreStaysOnPcYYB(t *testing.T) {
 	client := NewLoginBufferClientWithHTTPClient(&http.Client{Transport: loginBufferRoundTripFunc(func(req *http.Request) (*http.Response, error) {
 		if req.URL.String() != mainRefreshURL || req.Header.Get("Ual-Access-Businessid") != "pc_yyb" {
@@ -183,8 +233,23 @@ func TestRefreshCredentialsAppStoreStaysOnPcYYB(t *testing.T) {
 		}
 		return credentialTestResponse(`{"code":0,"user_info":{"open_id":"o-as","access_token":"1_new","refresh_token":"1_newr","expires_in":7200}}`), nil
 	})}, time.Second)
-	fresh, err := client.RefreshCredentials(context.Background(), LoginBufferCredentials{OpenID: "o-as", AccessToken: "1_as", RefreshToken: "1_asr", LoginType: "WX"})
-	if err != nil || fresh.AccessToken != "1_new" {
+	if fresh, err := client.RefreshCredentials(context.Background(), LoginBufferCredentials{OpenID: "o-as", AccessToken: "1_as", RefreshToken: "1_asr", LoginType: "WX"}); err != nil || fresh.AccessToken != "1_new" {
 		t.Fatalf("appstore refresh = %+v, %v", fresh, err)
+	}
+}
+
+func TestRefreshCredentialsGameAssistNormalizesLowercaseLoginType(t *testing.T) {
+	gw := &syzsGateway{t: t, reply: map[string]string{
+		syzsRefreshURL: `{"code":0,"msg":"RC_SUCCESS","userInfo":{"openId":"o-ga","accessToken":"1_new","refreshToken":"1_newr","loginType":"WX","expiresIn":7200}}`,
+	}}
+	client := NewLoginBufferClientWithHTTPClient(&http.Client{Transport: gw}, time.Second)
+	creds := gameAssistCreds()
+	creds.LoginType = "wx"
+	fresh, err := client.RefreshCredentials(context.Background(), creds)
+	if err != nil {
+		t.Fatalf("gameassist refresh with lowercase loginType failed: %v", err)
+	}
+	if gw.sent[0]["loginType"] != "WX" || fresh.LoginType != "WX" {
+		t.Fatalf("loginType not normalized to uppercase WX: sent=%q got=%q", gw.sent[0]["loginType"], fresh.LoginType)
 	}
 }

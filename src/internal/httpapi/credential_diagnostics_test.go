@@ -14,6 +14,7 @@ import (
 
 	"yyb_go/internal/pcmgr"
 	"yyb_go/internal/protocol"
+	"yyb_go/internal/qbbrowser"
 	"yyb_go/internal/store"
 )
 
@@ -129,6 +130,34 @@ func TestResponseDiagnosticsAreNotBusinessRejections(t *testing.T) {
 	}
 }
 
+func TestProtocolDiagnosticsPreserveTimeoutAlongsideRejection(t *testing.T) {
+	err := errors.Join(
+		&protocol.ManualAuthRejectedError{Code: -10},
+		&protocol.TimeoutStageError{Stage: "shortlink_exchange", Err: context.DeadlineExceeded},
+	)
+	out := httptest.NewRecorder()
+	writeProtocolCallError(out, err)
+	var response struct {
+		Data struct {
+			Timeout string               `json:"timeout_stage"`
+			Errors  []upstreamDiagnostic `json:"upstream_errors"`
+		} `json:"data"`
+	}
+	want := []upstreamDiagnostic{{Stage: "manual_auth", UpstreamCode: -10}}
+	if decode := json.Unmarshal(out.Body.Bytes(), &response); decode != nil || out.Code != 502 ||
+		response.Data.Timeout != "shortlink_exchange" || !reflect.DeepEqual(response.Data.Errors, want) {
+		t.Fatalf("combined diagnostics lost: %s", out.Body.String())
+	}
+}
+
+func TestTransferBusinessDiagnosticPreservesStage(t *testing.T) {
+	err := &protocol.LoginCodeRejectedError{Stage: "wx_login_transfer", Code: -12028}
+	want := []upstreamDiagnostic{{Stage: "wx_login_transfer", UpstreamCode: -12028}}
+	if got := credentialDiagnostics(err); !reflect.DeepEqual(got, want) {
+		t.Fatalf("unexpected transfer diagnostic: %+v", got)
+	}
+}
+
 func TestRefreshOutIncludesCurrentBusinessCodes(t *testing.T) {
 	acc := &store.WechatAccount{ID: 1}
 	err := &protocol.RefreshRejectedError{Code: 42002, Operation: "refresh_token"}
@@ -146,5 +175,22 @@ func TestNativeDiagnosticsKeepLayerAndNeverCopyUnknownStage(t *testing.T) {
 	want := []upstreamDiagnostic{{Stage: "shortlink_application", UpstreamCode: -14}, {Stage: "native_autoauth_business", UpstreamCode: -13}}
 	if !reflect.DeepEqual(credentialDiagnostics(err), want) {
 		t.Fatal("native diagnostic lost layer or exposed arbitrary stage")
+	}
+}
+
+func TestQQBrowserDiagnosticsAndFleetFailover(t *testing.T) {
+	err := errors.Join(
+		&qbbrowser.TokenRejectedError{Code: 10002},
+		&protocol.RefreshRejectedError{Code: 40030, Operation: "qbbrowser_wx_refresh", Message: "invalid refresh_token; re-scan required"},
+	)
+	want := []upstreamDiagnostic{
+		{Stage: "qbbrowser_login_buffer", UpstreamCode: 10002},
+		{Stage: "qbbrowser_wx_refresh", UpstreamCode: 40030},
+	}
+	if got := credentialDiagnostics(err); !reflect.DeepEqual(got, want) {
+		t.Fatalf("unexpected QQBrowser diagnostics: got=%+v want=%+v", got, want)
+	}
+	if !fleetFailover(&qbbrowser.TokenRejectedError{Code: 10002}) {
+		t.Fatal("expected fleetFailover to switch channel on QQBrowser 10002")
 	}
 }

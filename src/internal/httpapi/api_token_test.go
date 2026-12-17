@@ -197,7 +197,6 @@ func TestAPITokenProtectsPublicEndpoints(t *testing.T) {
 		{"Authorization 裸令牌", "/instances", map[string]string{"Authorization": testAPIToken}},
 		{"X-API-Token", "/instances", map[string]string{"X-API-Token": testAPIToken}},
 		{"查询参数", "/instances?token=" + testAPIToken, nil},
-		{"/openapi.json 带令牌", "/openapi.json", map[string]string{"Authorization": "Bearer " + testAPIToken}},
 	}
 	for _, tc := range cases {
 		rec := serveWithHeaders(t, handler, http.MethodGet, tc.path, "", tc.headers, nil)
@@ -205,6 +204,11 @@ func TestAPITokenProtectsPublicEndpoints(t *testing.T) {
 			t.Fatalf("valid token via %s: GET %s status = %d, want 200 (body=%s)",
 				tc.name, tc.path, rec.Code, rec.Body.String())
 		}
+	}
+	// API token 不是浏览器会话：文档端点即使带正确令牌也应隐藏为普通 404。
+	rec = serveWithHeaders(t, handler, http.MethodGet, "/openapi.json", "", map[string]string{"Authorization": "Bearer " + testAPIToken}, nil)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("GET /openapi.json with API token status = %d, want 404 (body=%s)", rec.Code, rec.Body.String())
 	}
 }
 

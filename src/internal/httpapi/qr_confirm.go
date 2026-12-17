@@ -3,12 +3,57 @@ package httpapi
 import (
 	"context"
 	"errors"
+	"net/http"
 	"strings"
 	"time"
 
+	"yyb_go/internal/gameassist"
 	"yyb_go/internal/pcmgr"
 	"yyb_go/internal/protocol"
+	"yyb_go/internal/qr"
 )
+
+func writeCallbackError(w http.ResponseWriter, err error) bool {
+	var callback *qr.AppstoreCallbackError
+	if errors.As(err, &callback) {
+		// All four scan pages retry 409/502. Repeating an OAuth exchange is unsafe.
+		writeRawJSON(w, http.StatusUnprocessableEntity, apiEnvelope{
+			Code: http.StatusUnprocessableEntity, Msg: callback.Error(),
+			Data: map[string]any{"stage": "appstore_oauth_callback", "retryable": false, "upstream_http_status": callback.Status, "redirected": callback.Redirected},
+		})
+		return true
+	}
+	var gaCallback *gameassist.CallbackError
+	if errors.As(err, &gaCallback) {
+		writeRawJSON(w, http.StatusUnprocessableEntity, apiEnvelope{
+			Code: http.StatusUnprocessableEntity,
+			Msg:  "手游助手授权回调被拒绝，账号未保存（请重新扫码）",
+			Data: map[string]any{"stage": "gameassist_oauth_callback", "retryable": false, "upstream_http_status": gaCallback.Status, "upstream_code": gaCallback.Code},
+		})
+		return true
+	}
+	var gaRejected *gameassist.ExchangeRejectedError
+	if errors.As(err, &gaRejected) {
+		writeRawJSON(w, http.StatusUnprocessableEntity, apiEnvelope{
+			Code: http.StatusUnprocessableEntity,
+			Msg:  "手游助手授权换票被拒绝，账号未保存（请重新扫码）",
+			Data: map[string]any{"stage": "gameassist_oauth_callback", "retryable": false, "upstream_code": gaRejected.Code},
+		})
+		return true
+	}
+	return false
+}
+
+func writeBufferError(w http.ResponseWriter, err error, scanOnly bool) {
+	if writeCallbackError(w, err) {
+		return
+	}
+	if scanOnly {
+		writeError(w, http.StatusConflict, "buffer not ready: 地区代理授权尚未完成")
+		return
+	}
+	writeError(w, http.StatusConflict, "buffer not ready: "+err.Error())
+}
 
 const (
 	loginBufferRetryWindow = 8 * time.Second

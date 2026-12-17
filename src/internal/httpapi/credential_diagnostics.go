@@ -36,6 +36,8 @@ func credentialDiagnostics(err error) []upstreamDiagnostic {
 		switch e := err.(type) {
 		case *pcmgr.BufferRejectedError:
 			item.Stage, item.UpstreamCode = "pcmgr_login_buffer", int64(e.Code)
+		case *qbbrowser.TokenRejectedError:
+			item.Stage, item.UpstreamCode = "qbbrowser_login_buffer", int64(e.Code)
 		case *pcmgr.RPCError:
 			switch e.Command {
 			case 20138:
@@ -47,23 +49,19 @@ func credentialDiagnostics(err error) []upstreamDiagnostic {
 			item.Stage = "refresh_token"
 			if e.Operation == "check_login" {
 				item.Stage = "check_login"
+			} else if e.Operation == "qbbrowser_wx_refresh" {
+				item.Stage = "qbbrowser_wx_refresh"
 			}
 			item.UpstreamCode, message = int64(e.Code), e.Message
 		case *protocol.LoginBufferRejectedError:
 			item.Stage, item.UpstreamCode, message = "login_buffer", int64(e.Code), e.Message
-		case *qbbrowser.TokenRejectedError:
-			// 渠道侧票据网关拒绝了推送的 QQ 浏览器 ctk（err_code 非 0）。这是
-			// login_buffer 阶段失败，和 pcmgr 的 BufferRejectedError 同级；
-			// 不映射的话，这条渠道的取码失败只剩一句 “call failed”，
-			// 操作者无法判断是票据失效还是网络/协议问题。
-			item.Stage, item.UpstreamCode = "login_buffer", int64(e.Code)
 		case *ldplayer.BufferRejectedError:
 			// 雷电游戏中心换票返回的 HTTP 状态或业务码（code!=200）。
 			item.Stage, item.UpstreamCode = "login_buffer", int64(e.Status)
 		case *protocol.ManualAuthRejectedError:
 			item.Stage, item.UpstreamCode = "manual_auth", e.Code
 		case *protocol.LoginCodeRejectedError:
-			if e.Stage == "jslogin_business" || e.Stage == "jslogin_result" {
+			if e.Stage == "wx_login_transfer" || e.Stage == "jslogin_business" || e.Stage == "jslogin_result" {
 				item.Stage, item.UpstreamCode = e.Stage, int64(e.Code)
 			}
 		case *protocol.ErrH5OAuthBusinessRejected:
@@ -120,23 +118,37 @@ func writeProtocolCallError(w http.ResponseWriter, err error) {
 		return
 	}
 	diagnostics := credentialDiagnostics(err)
-	if stage := responseFailureStage(err); stage != "" {
-		writeRawJSON(w, http.StatusBadGateway, apiEnvelope{
-			Code: http.StatusBadGateway,
-			Msg:  "call failed: " + err.Error(),
-			Data: map[string]any{"response_stage": stage, "upstream_errors": diagnostics, "request_rejected": false},
-		})
-		return
-	}
-	if len(diagnostics) == 0 {
+	responseStage, timeoutStage := responseFailureStage(err), timeoutFailureStage(err)
+	if responseStage == "" && timeoutStage == "" && len(diagnostics) == 0 {
 		writeError(w, http.StatusBadGateway, "call failed: "+err.Error())
 		return
+	}
+	data := map[string]any{"request_rejected": false}
+	if responseStage != "" {
+		data["response_stage"] = responseStage
+	}
+	if timeoutStage != "" {
+		data["timeout_stage"] = timeoutStage
+	}
+	if responseStage != "" || len(diagnostics) > 0 {
+		data["upstream_errors"] = diagnostics
+	}
+	if responseStage == "" && len(diagnostics) > 0 {
+		data["request_rejected"] = protocol.IsApplicationRequestRejection(err) || protocol.IsBusinessResponseRejection(err)
 	}
 	writeRawJSON(w, http.StatusBadGateway, apiEnvelope{
 		Code: http.StatusBadGateway,
 		Msg:  "call failed: " + err.Error(),
-		Data: map[string]any{"upstream_errors": diagnostics, "request_rejected": protocol.IsApplicationRequestRejection(err) || protocol.IsBusinessResponseRejection(err)},
+		Data: data,
 	})
+}
+
+func timeoutFailureStage(err error) string {
+	var stageErr *protocol.TimeoutStageError
+	if errors.As(err, &stageErr) && stageErr.Stage != "" {
+		return stageErr.Stage
+	}
+	return ""
 }
 
 func responseFailureStage(err error) string {

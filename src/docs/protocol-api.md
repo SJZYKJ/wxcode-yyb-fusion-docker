@@ -1,6 +1,6 @@
 # 协议接口说明
 
-wxcode-YYB 提供 `/wxapp/*` 标准入口和 `/wx/*` 兼容入口。运行中的服务可通过 `/docs` 打开 OpenAPI 页面，通过 `/openapi.json` 获取机器可读定义。
+YYB Go Enhanced 提供 `/wxapp/*` 标准入口和 `/wx/*` 兼容入口。启用并完成网页登录后，可通过 `/docs` 打开 Swagger，通过 `/openapi.json` 获取机器可读定义。v0.3.18 起，无有效网页登录会话时，两个入口均返回 404。
 
 ## 请求约定
 
@@ -71,7 +71,7 @@ v0.2.34 修复了 #101 报告的令牌校验遗漏，并统一覆盖所有协议
 2026-10-29 对同一份会话执行“控制小程序 → 页面示例 → 控制小程序”，三次均得到 32 字符 code，未重新登录或刷新 OAuth。这只验证该次取码与会话保留；其他应用的空 code、短连接拒绝和账号凭据拒绝仍需分别诊断，不能概括为某类 AppID 必然使整个账号失效。
 
 ```bash
-curl -X POST http://yyb-go:8088/wxapp/getCode \
+curl -X POST http://yyb-go:8000/wxapp/getCode \
   -H 'Content-Type: application/json' \
   -d '{"ref":"1","app_id":"wx0000000000000000"}'
 ```
@@ -151,7 +151,7 @@ v0.2.27 已修复操作名错误，当前版本包含修复。早期 #8 中缺�
 
 ### 自动授权补丁说明的评估（#75，2026-10-22）
 
-反馈者先补充了变更说明，当时 diff 附件显示上传失败；同日稍后已通过维护者收到完整 diff 和镜像。说明提出在现有 `js-login` 请求的字段 3 写入公众号授权 URL，并将 URL、query 或裸字符串都作为 OAuth code 接受；文档本身注明尚待真机验证，因此编译和模拟测试通过不等于网页授权已经跑通。
+反馈者先补充了[变更说明](https://github.com/525815266/YYB-Go-Enhanced/issues/75#issuecomment-6332952610)，当时 diff 附件显示上传失败；同日稍后已通过维护者收到完整 diff 和镜像。说明提出在现有 `js-login` 请求的字段 3 写入公众号授权 URL，并将 URL、query 或裸字符串都作为 OAuth code 接受；文档本身注明尚待真机验证，因此编译和模拟测试通过不等于网页授权已经跑通。
 
 字段有一处可核对的偏差：[Rprop/ipad 的协议定义](https://github.com/Rprop/ipad/blob/0278be2947eef98cb73f46579bce4428f7e93b96/protobuf/wechat_proto/applet.proto)和[nsky99/wechatclient 的协议定义](https://github.com/nsky99/wechatclient/blob/e1344339139a8a8a0b961ad3ee04c156ec23d8fb/pkg/wechat_sdk/mmpb/pb/JsLogin.proto)都将字段 3 定义为 `scope`、字段 5 为 `url`、字段 6 为 `state`。这些公开定义可用于检查字段，不能单凭它们证明当前 YYB 会话支持公众号自动授权。
 

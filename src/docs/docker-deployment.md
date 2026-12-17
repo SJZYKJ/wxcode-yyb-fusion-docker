@@ -2,11 +2,11 @@
 
 ## 优先使用官方镜像
 
-v0.2.26 起，仓库 `compose.yaml` 的默认镜像为 `chungg/wxcode-yyb-fusion:latest`，自动匹配 Linux amd64 / arm64。使用 `docker compose pull yyb-go` 后执行 `docker compose up -d --no-build`，无需在低性能盒子上下载 Go 依赖、编译或运行构建测试。首次安装的目录初始化见 [README](../README.md#docker-compose-快速开始)。
+v0.2.26 起，仓库 `compose.yaml` 的默认镜像为 `ghcr.io/525815266/yyb-go-enhanced:latest`，自动匹配 Linux amd64 / arm64。使用 `docker compose pull yyb-go` 后执行 `docker compose up -d --no-build`，无需在低性能盒子上下载 Go 依赖、编译或运行构建测试。首次安装的目录初始化见 [README](../README.md#docker-compose-快速开始)。
 
-`.env` 可设置 `YYB_IMAGE=chungg/wxcode-yyb-fusion:0.2.26` 固定版本。旧 Compose 文件如果仍写着别的镜像名，请先把 `image:` 一行更新成上面的地址，保留自己的挂载路径、端口与配置；仅执行 pull 不会自动改写旧文件。
+`.env` 可设置 `YYB_IMAGE=ghcr.io/525815266/yyb-go-enhanced:0.2.26` 固定版本。主分支构建会同步发布 `VERSION` 对应的镜像标签；正式 Release 仍以 `vX.Y.Z` 标签为准。旧 Compose 如果仍写着 `local/yyb-go:58492557cc66`，请先更新镜像行，保留自己的挂载路径、端口与配置；仅执行 pull 不会自动把旧文件改成官方镜像。
 
-这是应用镜像选择，不能修复 Docker daemon 本身访问 Docker Hub 的网络问题。32 位 ARM 系统不在 Docker 镜像矩阵内，可使用 Release 中的 Linux ARMv7 原生程序；查看 `uname -m` 与 `getconf LONG_BIT` 确认实际系统。
+这是应用镜像选择，不能修复 Docker daemon 本身访问 GHCR 的网络问题。32 位 ARM 系统不在 Docker 镜像矩阵内，可使用 Release 中的 Linux ARMv7 原生程序；查看 `uname -m` 与 `getconf LONG_BIT` 确认实际系统。
 
 ## 更新后页面仍旧：整套 resource 挂载覆盖镜像
 
@@ -15,7 +15,7 @@ v0.2.26 起，仓库 `compose.yaml` 的默认镜像为 `chungg/wxcode-yyb-fusion
 下面按该 issue 的实际挂载路径举例，将 `yyb-go` 换成自己的容器名，并使用**当前运行版本对应**的镜像。先备份网页文件，只复制两类界面资源，不删除或覆盖 `db/`、`avatars/`、`qr/`：
 
 ```bash
-yyb_web_image=chungg/wxcode-yyb-fusion:0.2.46
+yyb_web_image=ghcr.io/525815266/yyb-go-enhanced:0.2.46
 docker pull "$yyb_web_image"
 tar -czf "/root/yyb/web-before-update-$(date +%Y%m%d-%H%M%S).tar.gz" \
   -C /root/yyb/resource templates static
@@ -46,7 +46,7 @@ docker network inspect qinglong_default >/dev/null 2>&1 || docker network create
 docker network connect qinglong_default qinglong
 ```
 
-已经连接时无需重复执行 connect。在青龙自己的 Compose 中也声明同一外部网络，避免下一次重建丢失连接。两者同网后，YYB 的面板地址可填 `http://qinglong:5700`，青龙里的 YYB 地址可填 `yyb-go:8088`。跨主机部署应使用实际可达地址。
+已经连接时无需重复执行 connect。在青龙自己的 Compose 中也声明同一外部网络，避免下一次重建丢失连接。两者同网后，YYB 的面板地址可填 `http://qinglong:5700`，青龙里的 YYB 地址可填 `yyb-go:8000`。跨主机部署应使用实际可达地址。
 
 ## SQLite / permission denied
 
@@ -57,7 +57,7 @@ docker network connect qinglong_default qinglong
 docker compose stop yyb-go
 mkdir -p data/db data/avatars data/qr
 docker run --rm --user 0 --entrypoint sh \
-  -v "$PWD/data:/data" chungg/wxcode-yyb-fusion:latest \
+  -v "$PWD/data:/data" ghcr.io/525815266/yyb-go-enhanced:latest \
   -c 'chown -R yyb:yyb /data/db /data/avatars /data/qr && chmod -R u+rwX /data/db /data/avatars /data/qr'
 docker compose up -d --no-build
 ```

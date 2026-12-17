@@ -23,6 +23,27 @@ var ErrLoginCodeUnavailable = errors.New("wx.login returned no code; check the a
 
 var ErrCachedSessionUnavailable = errors.New("authorization rejected and no reusable protocol session; re-scan required")
 
+// TimeoutStageError records which protocol phase hit a deadline without
+// exposing network endpoints, proxy credentials or account identifiers.
+type TimeoutStageError struct {
+	Stage string
+	Err   error
+}
+
+func (e *TimeoutStageError) Error() string { return e.Err.Error() }
+func (e *TimeoutStageError) Unwrap() error { return e.Err }
+
+func wrapTimeoutStage(stage string, err error) error {
+	if err == nil || !IsTimeoutError(err) {
+		return err
+	}
+	var existing *TimeoutStageError
+	if errors.As(err, &existing) {
+		return err
+	}
+	return &TimeoutStageError{Stage: stage, Err: err}
+}
+
 type Config struct {
 	ShortlinkTimeout        time.Duration
 	LoginTimeout            time.Duration
@@ -45,6 +66,10 @@ type Config struct {
 	// that does not set it behaves as before; a negative value switches the guard
 	// off.
 	FreshSessionWindow time.Duration
+	// RecoveryCooldown is how long a failed -14 session repair holds off before
+	// trying again for the same target; zero keeps DefaultRecoveryCooldown and a
+	// negative value switches the cooldown off.
+	RecoveryCooldown time.Duration
 }
 
 func DefaultConfig() Config {
@@ -85,15 +110,17 @@ type Pool struct {
 	// codeLocks serialize wx.login requests for one account. Different
 	// accounts keep running concurrently, while a single account cannot have
 	// two one-time login codes consumed at the same time.
-	codeLocks   map[int64]chan struct{}
-	codeRepairs map[string]codeRepairAttempt
+	codeLocks         map[int64]chan struct{}
+	codeRepairs       map[string]codeRepairAttempt
+	staleSavedTickets map[string]*store.WechatAccount
 	// verified remembers the last successful request per account and route,
 	// so a -14 right after it is not mistaken for an expired session.
 	verified map[string]verifiedSession
 	// budget limits how often traffic may reach the OAuth layer per account.
 	budget *loginBudget
 	// freshWindow is the guard window in force, in nanoseconds; zero is off.
-	freshWindow atomic.Int64
+	freshWindow      atomic.Int64
+	recoveryCooldown atomic.Int64
 
 	loginSem     chan struct{}
 	shortlinkSem chan struct{}
@@ -129,17 +156,19 @@ func NewPool(cfg Config, db *store.DB) *Pool {
 		cfg.DeviceIdentity = def.DeviceIdentity
 	}
 	p := &Pool{
-		cfg:          cfg,
-		db:           db,
-		locks:        map[string]chan struct{}{},
-		codeLocks:    map[int64]chan struct{}{},
-		codeRepairs:  map[string]codeRepairAttempt{},
-		verified:     map[string]verifiedSession{},
-		budget:       newLoginBudget(cfg.LoginBudget, cfg.LoginWindow),
-		loginSem:     make(chan struct{}, cfg.MaxLoginConcurrency),
-		shortlinkSem: make(chan struct{}, cfg.MaxShortlinkConcurrency),
+		cfg:               cfg,
+		db:                db,
+		locks:             map[string]chan struct{}{},
+		codeLocks:         map[int64]chan struct{}{},
+		codeRepairs:       map[string]codeRepairAttempt{},
+		staleSavedTickets: map[string]*store.WechatAccount{},
+		verified:          map[string]verifiedSession{},
+		budget:            newLoginBudget(cfg.LoginBudget, cfg.LoginWindow),
+		loginSem:          make(chan struct{}, cfg.MaxLoginConcurrency),
+		shortlinkSem:      make(chan struct{}, cfg.MaxShortlinkConcurrency),
 	}
 	p.freshWindow.Store(int64(EffectiveFreshWindow(cfg.FreshSessionWindow)))
+	p.recoveryCooldown.Store(int64(EffectiveRecoveryCooldown(cfg.RecoveryCooldown)))
 	return p
 }
 
@@ -155,7 +184,7 @@ func ProviderOf(acc *store.WechatAccount) string {
 func (p *Pool) GetCode(ctx context.Context, loginBuffer, appID string, accountID int64, tcpProxy string, fallbackDirect bool, expected ...*store.WechatAccount) (map[string]any, error) {
 	codeLock := p.codeLockFor(accountID)
 	if err := acquire(ctx, codeLock); err != nil {
-		return nil, err
+		return nil, wrapTimeoutStage("account_lock", err)
 	}
 	defer release(codeLock)
 
@@ -220,18 +249,22 @@ func retryLoginCode(ctx context.Context, call func() (map[string]any, error), in
 	return result, nil
 }
 
+func (p *Pool) requestPhoneNumber(ctx context.Context, st WmpfSession, appID string) (map[string]any, error) {
+	plain := buildPhoneRequest(st.Session.UIN, appID, st.Session.HostAppID, st.Device.SessDevice)
+	envelope, err := buildTransferPacket(st.Session, plain)
+	if err != nil {
+		return nil, err
+	}
+	code, resp, err := p.sendEnvelope(ctx, st, envelope)
+	if err != nil {
+		return nil, wrapTimeoutStage("shortlink_exchange", err)
+	}
+	return parseRawResponse(code, resp), nil
+}
+
 func (p *Pool) GetPhoneNumber(ctx context.Context, loginBuffer, appID string, accountID int64, tcpProxy string, fallbackDirect bool, expected ...*store.WechatAccount) (map[string]any, error) {
 	return p.run(ctx, loginBuffer, accountID, tcpProxy, fallbackDirect, func(ctx context.Context, st WmpfSession) (map[string]any, error) {
-		plain := buildPhoneRequest(st.Session.UIN, appID, st.Session.HostAppID, st.Device.SessDevice)
-		envelope, err := buildTransferPacket(st.Session, plain)
-		if err != nil {
-			return nil, err
-		}
-		code, resp, err := p.sendEnvelope(ctx, st, envelope)
-		if err != nil {
-			return nil, err
-		}
-		return parseRawResponse(code, resp), nil
+		return p.requestPhoneNumber(ctx, st, appID)
 	}, expected...)
 }
 
@@ -247,7 +280,7 @@ func (p *Pool) OperateWXData(ctx context.Context, loginBuffer, appID string, pay
 		}
 		code, resp, err := p.sendEnvelope(ctx, st, envelope)
 		if err != nil {
-			return nil, err
+			return nil, wrapTimeoutStage("shortlink_exchange", err)
 		}
 		return parseRawResponse(code, resp), nil
 	}, expected...)
@@ -258,13 +291,49 @@ func (p *Pool) Invalidate(ctx context.Context, accountID int64, tcpProxy string)
 }
 
 // PrepareSession consumes a newly confirmed scan ticket while it is fresh and
-// persists the protocol state. It requests no application code and makes no
-// claim about the server accepting future business calls or long-term renewal.
+// establishes a protocol session via ManualAuth without reusing stale state.
+// It requests no application code and makes no claim about the server accepting
+// future business calls or long-term renewal.
 func (p *Pool) PrepareSession(ctx context.Context, acc *store.WechatAccount, proxy string, fallback bool) error {
-	_, err := p.run(ctx, acc.LoginBuffer, acc.ID, proxy, fallback, func(context.Context, WmpfSession) (map[string]any, error) {
-		return nil, nil
-	}, acc)
-	return err
+	if acc == nil || acc.LoginBuffer == "" {
+		return fmt.Errorf("login_buffer is empty")
+	}
+	err := p.prepareSessionRoute(ctx, acc, proxy, fallback)
+	if err == nil || proxy == "" || !fallback || errors.Is(err, store.ErrAccountAuthorizationChanged) {
+		return err
+	}
+	var rejected *ManualAuthRejectedError
+	if errors.As(err, &rejected) && rejected.Code == -10 {
+		return err
+	}
+	return p.prepareSessionRoute(ctx, acc, "", false)
+}
+
+func (p *Pool) prepareSessionRoute(ctx context.Context, acc *store.WechatAccount, tcpProxy string, fallbackDirect bool) error {
+	ctx, cancel := context.WithTimeout(ctx, p.cfg.LoginTimeout)
+	defer cancel()
+	lock := p.lockFor(fmt.Sprintf("%d\x00%s", acc.ID, tcpProxy))
+	if err := acquire(ctx, lock); err != nil {
+		return wrapTimeoutStage("account_lock", err)
+	}
+	defer release(lock)
+	current, err := p.db.GetAccount(ctx, acc.ID)
+	if err != nil {
+		return err
+	}
+	if !current.SameAuthorization(acc) {
+		return store.ErrAccountAuthorizationChanged
+	}
+	if err = acquire(ctx, p.loginSem); err != nil {
+		return wrapTimeoutStage("login_queue", err)
+	}
+	defer release(p.loginSem)
+	device := p.deviceFor(ctx, current)
+	st, err := p.loginAndSession(ctx, current.LoginBuffer, tcpProxy, fallbackDirect, device)
+	if err != nil {
+		return wrapTimeoutStage("longlink_login", err)
+	}
+	return p.db.PutSessionForAccount(ctx, current, st.Session.UIN, st.toBlob(), sessionExpiresAt(st, p.cfg.SessionTTL), tcpProxy)
 }
 
 func (p *Pool) invalidateExpected(ctx context.Context, accountID int64, proxy string, expected ...*store.WechatAccount) error {
@@ -309,7 +378,7 @@ func (p *Pool) run(ctx context.Context, loginBuffer string, accountID int64, tcp
 	if errors.As(err, &recovery) {
 		return nil, err
 	}
-	if tcpProxy != "" && fallbackDirect {
+	if tcpProxy != "" && fallbackDirect && !(len(expected) > 0 && ProviderOf(expected[0]) == "ldplayer" && !p.HasReusableSession(ctx, accountID, "")) {
 		st, err = p.state(ctx, loginBuffer, accountID, "", false, expected...)
 		if err != nil {
 			return nil, err
@@ -342,7 +411,7 @@ func (p *Pool) state(ctx context.Context, loginBuffer string, accountID int64, t
 	}
 	lock := p.lockFor(fmt.Sprintf("%d\x00%s", accountID, tcpProxy))
 	if err := acquire(ctx, lock); err != nil {
-		return WmpfSession{}, err
+		return WmpfSession{}, wrapTimeoutStage("account_lock", err)
 	}
 	defer release(lock)
 	acc, err = p.db.GetAccount(ctx, accountID)
@@ -366,27 +435,36 @@ func (p *Pool) state(ctx context.Context, loginBuffer string, accountID int64, t
 	if len(expected) > 0 && !acc.SameAuthorization(expected[0]) {
 		return WmpfSession{}, store.ErrAccountAuthorizationChanged
 	}
-	if acc.SessionOnly() {
+	if IsNativeOnlyAccount(acc) {
 		if saved, err := p.nativeRecoveryState(ctx, accountID, tcpProxy); err == nil {
 			restored, restoreErr := p.restoreNativeSession(ctx, acc, saved)
 			if restoreErr != nil {
 				return WmpfSession{}, &CodeSessionRecoveryError{Cause: restoreErr}
 			}
-			restored.CachedOnly = true
+			restored.CachedOnly = acc.SessionOnly()
 			restored.Device = device
 			return restored, nil
 		}
-		return WmpfSession{}, ErrCachedSessionUnavailable
+		if acc.SessionOnly() {
+			return WmpfSession{}, ErrCachedSessionUnavailable
+		}
+		if ProviderOf(acc) == "ldplayer" {
+			if row, rowErr := p.db.GetSessionForRecovery(ctx, accountID, tcpProxy); rowErr == nil && row != nil {
+				// Single-shot LDPlayer ticket was already consumed on this route;
+				// never replay ManualAuth with it once native state is exhausted.
+				return WmpfSession{}, ErrCachedSessionUnavailable
+			}
+		}
 	}
 	// Valid account credentials use saved-ticket login first, as in v0.2.49.
 	// Do not let an optional native recovery failure mask that usable path.
 	if err = acquire(ctx, p.loginSem); err != nil {
-		return WmpfSession{}, err
+		return WmpfSession{}, wrapTimeoutStage("login_queue", err)
 	}
 	defer release(p.loginSem)
 	st, err := p.loginAndSession(ctx, loginBuffer, tcpProxy, fallbackDirect, device)
 	if err != nil {
-		return WmpfSession{}, err
+		return WmpfSession{}, wrapTimeoutStage("longlink_login", err)
 	}
 	uin := st.Session.UIN
 	expiresAt := sessionExpiresAt(st, p.cfg.SessionTTL)

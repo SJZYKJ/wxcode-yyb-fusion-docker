@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"yyb_go/internal/store"
 )
@@ -76,15 +77,31 @@ func (a *App) handleAccountCompact(w http.ResponseWriter, r *http.Request) {
 	}
 	// Ownership is stored separately. Move it first; if the YYB database fails,
 	// restore ownership with the inverse map so the two stores stay aligned.
+	liveIDs := make([]int64, 0, len(accounts))
+	remappedIDs := make([]int64, 0, len(accounts))
+	for _, account := range accounts {
+		liveIDs = append(liveIDs, account.ID)
+		newID := account.ID
+		if movedID, ok := mapping[account.ID]; ok {
+			newID = movedID
+		}
+		remappedIDs = append(remappedIDs, newID)
+	}
 	if a.auth != nil {
-		if err = a.auth.RemapAccountIDs(r.Context(), mapping); err != nil {
+		if err = a.auth.RemapAccountIDs(r.Context(), mapping, liveIDs); err != nil {
 			writeError(w, http.StatusInternalServerError, "迁移用户归属失败："+err.Error())
 			return
 		}
 	}
 	if _, err = a.db.CompactAccountIDs(r.Context()); err != nil {
 		if a.auth != nil {
-			_ = a.auth.RemapAccountIDs(r.Context(), invertAccountIDMap(mapping))
+			rollbackCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			rollbackErr := a.auth.RemapAccountIDs(rollbackCtx, invertAccountIDMap(mapping), remappedIDs)
+			cancel()
+			if rollbackErr != nil {
+				writeError(w, http.StatusInternalServerError, "迁移账号 ID 失败且用户归属回滚失败，请停止账号整理并从备份恢复")
+				return
+			}
 		}
 		writeError(w, http.StatusInternalServerError, "迁移账号 ID 失败："+err.Error())
 		return
@@ -100,8 +117,9 @@ func (a *App) handleAccountCompact(w http.ResponseWriter, r *http.Request) {
 		a.clearKeepAliveRetry(newID)
 	}
 	qinglongSynced := false
+	envName, _ := a.qingLongServerEnvName(r.Context())
 	if a.qinglong.configured() {
-		qinglongSynced = remapYYBServerIDs(r.Context(), a.qinglong, mapping)
+		qinglongSynced = remapYYBServerIDs(r.Context(), a.qinglong, envName, mapping)
 		if updatedAccounts, listErr := a.db.ListAccounts(r.Context()); listErr == nil {
 			jobsSynced := true
 			for _, account := range updatedAccounts {
@@ -116,7 +134,7 @@ func (a *App) handleAccountCompact(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"mode": "compacted", "changed_count": len(items), "changes": items,
 		"qinglong_synced": qinglongSynced,
-		"note":            "账号数据已迁移到连续 ID；已配置面板时会同步 YYB_SERVER 和托管任务，未托管的外部脚本请自行检查旧 ID。",
+		"note":            "账号数据已迁移到连续 ID；已配置面板时会同步 " + envName + " 和托管任务，未托管的外部脚本请自行检查旧 ID。",
 	})
 }
 
@@ -128,14 +146,17 @@ func invertAccountIDMap(mapping map[int64]int64) map[int64]int64 {
 	return out
 }
 
-func remapYYBServerIDs(ctx context.Context, client *qingLongClient, mapping map[int64]int64) bool {
-	envs, err := client.listEnvs(ctx, "YYB_SERVER")
+func remapYYBServerIDs(ctx context.Context, client *qingLongClient, envName string, mapping map[int64]int64) bool {
+	if strings.TrimSpace(envName) == "" {
+		envName = defaultPanelServerEnvName
+	}
+	envs, err := client.listEnvs(ctx, envName)
 	if err != nil {
 		return false
 	}
 	changed := false
 	for _, env := range envs {
-		if env.Name != "YYB_SERVER" {
+		if env.Name != envName {
 			continue
 		}
 		lines := strings.Split(strings.ReplaceAll(env.Value, "\r\n", "\n"), "\n")

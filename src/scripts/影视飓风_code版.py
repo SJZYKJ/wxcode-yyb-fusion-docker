@@ -33,6 +33,7 @@ QYWX_TOKEN = __import__("os").getenv("QYWX_TOKEN", "")  # 企业微信机器人 
   QYWX_TOKEN        企业微信机器人 Webhook key，可选（机器人地址 ?key= 后面的值）
   PROXY_API         品赞代理提取 API，可选
   PROXY_TYPE        http / socks5，默认 http
+  YYB_SERVER        每行一个 地址@账号引用，使用 OpenID 可缓存业务会话
   CODE_SERVER       本地 code 服务地址，默认 127.0.0.1:8088
 
 依赖：
@@ -162,7 +163,11 @@ def direct_session() -> requests.Session:
     return session
 
 
+_PROXY_API_DISABLED_REASON = ""
+
+
 def parse_proxy_response(text: Any) -> Dict[str, Any] | None:
+    global _PROXY_API_DISABLED_REASON
     if not isinstance(text, str):
         text = json.dumps(text, ensure_ascii=False)
 
@@ -170,41 +175,62 @@ def parse_proxy_response(text: Any) -> Dict[str, Any] | None:
     if not text:
         return None
 
-    try:
-        data = json.loads(text)
-        proxy_obj = None
+    if text.startswith(("{", "[")):
+        try:
+            data = json.loads(text)
+            proxy_obj = None
+            if isinstance(data, dict):
+                raw_data = data.get("data")
+                if isinstance(raw_data, list) and raw_data:
+                    proxy_obj = raw_data[0]
+                elif isinstance(raw_data, dict):
+                    if isinstance(raw_data.get("list"), list) and raw_data["list"]:
+                        proxy_obj = raw_data["list"][0]
+                    elif isinstance(raw_data.get("proxy_list"), list) and raw_data["proxy_list"]:
+                        proxy_obj = raw_data["proxy_list"][0]
+                    else:
+                        proxy_obj = raw_data
+                elif data.get("ip") and data.get("port"):
+                    proxy_obj = data
+                elif isinstance(data.get("result"), dict):
+                    proxy_obj = data["result"]
 
-        if isinstance(data.get("data"), list) and data["data"]:
-            proxy_obj = data["data"][0]
-        elif isinstance(data.get("data"), dict):
-            proxy_obj = data["data"]
-        elif data.get("ip") and data.get("port"):
-            proxy_obj = data
-        elif isinstance(data.get("result"), dict):
-            proxy_obj = data["result"]
+                if isinstance(proxy_obj, str) and ":" in proxy_obj:
+                    text = proxy_obj.strip()
+                    proxy_obj = None
 
-        if proxy_obj:
-            host = proxy_obj.get("ip") or proxy_obj.get("host")
-            port = proxy_obj.get("port")
-            if host and port:
+                if isinstance(proxy_obj, dict):
+                    host = proxy_obj.get("ip") or proxy_obj.get("host")
+                    port = proxy_obj.get("port")
+                    if host and port and str(port).isdigit() and 1 <= int(port) <= 65535:
+                        return {
+                            "host": str(host).strip(),
+                            "port": int(port),
+                            "username": str(proxy_obj.get("user") or proxy_obj.get("username") or proxy_obj.get("account") or ""),
+                            "password": str(proxy_obj.get("pass") or proxy_obj.get("password") or ""),
+                        }
+                msg = str(data.get("message") or data.get("msg") or "").strip()
+                if msg and any(k in msg for k in ("白名单", "业务已关闭", "余额", "套餐", "过期", "禁用", "不存在")):
+                    _PROXY_API_DISABLED_REASON = msg
+            return None
+        except Exception:
+            return None
+
+    if text.startswith("<"):
+        return None
+
+    first_line = text.splitlines()[0].strip()
+    if ":" in first_line:
+        parts = first_line.split(":")
+        if len(parts) >= 2 and parts[0].strip() and parts[1].strip().isdigit():
+            port_num = int(parts[1].strip())
+            if 1 <= port_num <= 65535:
                 return {
-                    "host": str(host),
-                    "port": int(port),
-                    "username": proxy_obj.get("user") or proxy_obj.get("username") or "",
-                    "password": proxy_obj.get("pass") or proxy_obj.get("password") or "",
+                    "host": parts[0].strip(),
+                    "port": port_num,
+                    "username": parts[2].strip() if len(parts) > 2 else "",
+                    "password": parts[3].strip() if len(parts) > 3 else "",
                 }
-    except Exception:
-        pass
-
-    if ":" in text:
-        parts = text.split(":")
-        if len(parts) >= 2:
-            return {
-                "host": parts[0],
-                "port": int(parts[1]),
-                "username": parts[2] if len(parts) > 2 else "",
-                "password": parts[3] if len(parts) > 3 else "",
-            }
 
     return None
 
@@ -257,6 +283,10 @@ def get_valid_proxy(account_name: str) -> Tuple[Dict[str, str] | None, str]:
         print(f"⚠️ [代理] {account_name} 未配置 PROXY_API，使用直连")
         return None, ""
 
+    if _PROXY_API_DISABLED_REASON:
+        print(f"⚠️ [代理] 代理接口暂不可用({_PROXY_API_DISABLED_REASON})，本轮直接直连")
+        return None, ""
+
     print(f"🌐 [代理] {account_name} 正在获取品赞代理...")
 
     for index in range(1, PROXY_RETRY_TIMES + 1):
@@ -265,6 +295,9 @@ def get_valid_proxy(account_name: str) -> Tuple[Dict[str, str] | None, str]:
             proxy_info = parse_proxy_response(response.text)
 
             if not proxy_info:
+                if _PROXY_API_DISABLED_REASON:
+                    print(f"⚠️ [代理] 代理接口返回限制({_PROXY_API_DISABLED_REASON})，切换直连")
+                    return None, ""
                 print(f"⚠️ [代理] 第 {index} 次代理解析失败")
                 continue
 
@@ -585,6 +618,16 @@ def api_post(server: str, url: str, token: str, proxies: Dict[str, str] | None, 
 
 
 # ====================== Token缓存管理 ======================
+def token_cache_key(server: str) -> str | None:
+    if "@" not in server:
+        return server
+    endpoint, ref = _yyb_parts(server)
+    # 数字 ID/UIN 可能重新分配，不用它跨运行复用业务会话。
+    if not endpoint or not ref or ref.isdecimal():
+        return None
+    return f"yyb-openid:{endpoint}@{ref}"
+
+
 def load_token_cache() -> Dict[str, Any]:
     try:
         if os.path.exists(COOKIE_FILE):
@@ -605,8 +648,8 @@ def save_token_cache(cache: Dict[str, Any]) -> None:
 
 
 def get_cached_token(server: str) -> str | None:
-    cache = load_token_cache()
-    data = cache.get(server)
+    key = token_cache_key(server)
+    data = load_token_cache().get(key) if key else None
     if data and data.get("token") and data.get("expireTime"):
         try:
             expire = datetime.fromisoformat(data["expireTime"]).timestamp() * 1000
@@ -619,8 +662,8 @@ def get_cached_token(server: str) -> str | None:
 
 
 def get_cached_extra(server: str) -> Dict[str, str]:
-    cache = load_token_cache()
-    data = cache.get(server)
+    key = token_cache_key(server)
+    data = load_token_cache().get(key) if key else None
     if isinstance(data, dict):
         return {
             "sessionId": str(data.get("sessionId") or ""),
@@ -630,19 +673,25 @@ def get_cached_extra(server: str) -> Dict[str, str]:
 
 
 def set_cached_token(server: str, token: str, expire_time: str, extra: Dict[str, Any] | None = None) -> None:
+    key = token_cache_key(server)
+    if key is None:
+        return
     cache = load_token_cache()
     entry: Dict[str, Any] = {"token": token, "expireTime": expire_time, "updateTime": datetime.now().isoformat()}
     if extra:
         entry.update(extra)
-    cache[server] = entry
+    cache[key] = entry
     save_token_cache(cache)
 
 
 def clear_cached_token(server: str) -> None:
+    key = token_cache_key(server)
+    if key is None:
+        return
     try:
         cache = load_token_cache()
-        if server in cache:
-            del cache[server]
+        if key in cache:
+            del cache[key]
             with open(COOKIE_FILE, "w", encoding="utf-8") as f:
                 json.dump(cache, f, ensure_ascii=False, indent=2)
             print(f"🗑️ [缓存] 已清除 {server} 失效 token")
@@ -653,6 +702,8 @@ def clear_cached_token(server: str) -> None:
 def login_with_cache(server: str, proxies: Dict[str, str] | None) -> Tuple[str | None, Dict[str, Any] | None]:
     """优先使用缓存 token（签到页接口验证），失效自动 code 刷新"""
     global SESSION_ID, COOKIE_HEADER
+    SESSION_ID = ""
+    COOKIE_HEADER = ""
     cache_token = get_cached_token(server)
     if cache_token:
         extra = get_cached_extra(server)
@@ -838,6 +889,9 @@ def build_notify(results: List[Dict[str, Any]]) -> str:
 
 def main() -> None:
     log_title()
+    if not SERVERS:
+        print("YYB_SERVER 没有有效账号，请检查青龙任务使用的环境变量。")
+        return
 
     results: List[Dict[str, Any]] = []
 
@@ -966,7 +1020,7 @@ def _yyb_phone(server, *args, **kwargs):
     return body.get("result") or body.get("data") or body
 
 
-if _yyb_accounts():
+if "YYB_SERVER" in _yyb_os.environ:
     SERVERS = _yyb_accounts()
 
 

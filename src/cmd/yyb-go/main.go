@@ -17,6 +17,7 @@ import (
 
 	"yyb_go/internal/httpapi"
 	"yyb_go/internal/protocol"
+	"yyb_go/internal/qr"
 )
 
 func main() {
@@ -158,7 +159,10 @@ func main() {
 		QingLongClientID:  clientID,
 		QingLongSecret:    clientSecret,
 		Port:              *port,
-		QingLongServer:    os.Getenv("YYB_QINGLONG_SERVER"),
+		QingLongServer:    getEnvWithFallback("YYB_QINGLONG_SERVER", "YYB_QINGLONG_SERVER_FORMAT"),
+		QingLongServerEnv: os.Getenv("YYB_QINGLONG_SERVER_ENV"),
+		QingLongRepo:      os.Getenv("YYB_QINGLONG_REPO"),
+		QingLongRefMode:   getEnvWithFallback("YYB_QINGLONG_REF_MODE", "YYB_ACCOUNT_REF_MODE"),
 		AuthDriver:        authDriver,
 		AuthDSN:           os.Getenv("YYB_AUTH_DSN"),
 		AuthMySQLDSN:      legacyAuthDSN,
@@ -215,8 +219,6 @@ func main() {
 		// 上游 0.3.x 新增：协议路由令牌、集成接口令牌、青龙脚本仓库与账号 ref 模式。
 		ProtocolToken:    os.Getenv("YYB_PROTOCOL_TOKEN"),
 		IntegrationToken: os.Getenv("YYB_INTEGRATION_TOKEN"),
-		QingLongRepo:     os.Getenv("YYB_QINGLONG_REPO"),
-		QingLongRefMode:  getEnvWithFallback("YYB_QINGLONG_REF_MODE", "YYB_ACCOUNT_REF_MODE"),
 	}
 
 	if *resetAdmin != "" {
@@ -230,11 +232,20 @@ func main() {
 	} else if len(dnsServers) > 0 {
 		log.Printf("using configured DNS servers: %s", strings.Join(dnsServers, ", "))
 	}
+	appPingInterval, appPingTimeout := qr.ConfigureAppstoreSubscription(
+		envDuration("YYB_APPSTORE_PING_INTERVAL", qr.DefaultAppstorePingInterval),
+		envDuration("YYB_APPSTORE_PING_TIMEOUT", qr.DefaultAppstorePingTimeout),
+	)
 	app, err := httpapi.NewApp(cfg)
 	if err != nil {
 		log.Fatalf("init app: %v", err)
 	}
 	defer app.Close()
+	app.StartDeviceSubscriptions()
+	_, _, effectiveInterval, effectiveTimeout := qr.SubscriptionSummary()
+	_ = appPingInterval
+	_ = appPingTimeout
+	log.Printf("device subscription heartbeat: interval=%s pong_timeout=%s", effectiveInterval, effectiveTimeout)
 
 	addr := fmt.Sprintf("%s:%d", *host, *port)
 	srv := &http.Server{

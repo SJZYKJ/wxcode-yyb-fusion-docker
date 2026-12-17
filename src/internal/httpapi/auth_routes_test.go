@@ -30,10 +30,9 @@ func TestAuthenticatedConsoleAutomationRoutes(t *testing.T) {
 			{method: http.MethodPost, path: "/wx/code", status: http.StatusBadRequest},
 			{method: http.MethodGet, path: "/wxapp/getCode", status: http.StatusMethodNotAllowed},
 			{method: http.MethodGet, path: "/wx/code", status: http.StatusMethodNotAllowed},
-			// 未注册的路径：合并后 router.Use(requireBrowserSession) 在 NoRoute 之前生效，
-			// 所以「不存在」表现为 303 到登录页（页面形态）或 401（/api/ 形态），不再是 404。
-			{method: http.MethodPost, path: "/wxapp/getcode", status: http.StatusSeeOther, redirect: "/login?next="},
-			{method: http.MethodPost, path: "/api/wxapp/getCode", status: http.StatusUnauthorized},
+			// 未注册的路径必须到达 NoRoute 的普通 JSON 404，不能被登录重定向或鉴权错误掩盖。
+			{method: http.MethodPost, path: "/wxapp/getcode", status: http.StatusNotFound},
+			{method: http.MethodPost, path: "/api/wxapp/getCode", status: http.StatusNotFound},
 			// 页面形态入口：未登录返回 303 到登录页（不再是 401 JSON）。
 			{method: http.MethodGet, path: "/accounts", status: http.StatusSeeOther, redirect: "/login?next="},
 			{method: http.MethodPost, path: "/accounts/proxy", status: http.StatusSeeOther, redirect: "/login?next="},

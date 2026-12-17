@@ -26,10 +26,18 @@ const managedTaskPrefix = "[YYB:"
 // 所以这个值只在「这个脚本从来没有过定时任务」时才会用到。
 const defaultAccountTaskSchedule = "0 9 * * *"
 
+// 上游 v0.3.x 多仓库脚本池默认目录。
+const (
+	enhancedLegacyScriptsRoot = "525815266_YYB-Go-Enhanced/scripts"
+	enhancedMainScriptsRoot   = "525815266_YYB-Go-Enhanced_main/scripts"
+	defaultQingLongRepo       = "SuperNaiBA_YYB-GO-Script," + enhancedLegacyScriptsRoot + "," + enhancedMainScriptsRoot
+)
+
 type scriptSource struct {
 	Key      string // 脚本相对路径，如 code脚本/绿鼻子.js；也是 account_script_jobs.script_key
 	Name     string // 文件名，如 绿鼻子.js
 	Dir      string // 所在目录；脚本直接放在脚本根目录时为空
+	TaskRoot string // 上游多仓库脚本根；空表示使用本地脚本目录相对路径
 	Schedule string // 给账号建任务时用的调度
 	// 青龙里跑同一个脚本、且不是网关托管的任务。它和账号任务会各跑一遍，
 	// 页面上据此提示「重复执行」，但不阻止用户操作。
@@ -276,6 +284,14 @@ func (a *App) handleQingLongJobEnable(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"enabled": false, "provisioned": true, "ql_cron_id": job.QLCronID})
 		return
 	}
+	if primary := fleetPrimaryOf(acc); primary > 0 && primary != acc.ID {
+		writeRawJSON(w, http.StatusConflict, apiEnvelope{
+			Code: http.StatusConflict,
+			Msg:  fmt.Sprintf("账号 %d 是多渠道子成员，无法单独取码；请改用主账号 %d 管理并运行任务", acc.ID, primary),
+			Data: map[string]any{"primary_ref": primary, "member_ref_not_allowed": true},
+		})
+		return
+	}
 	catalog, err := a.scriptCatalog(r.Context())
 	if err != nil {
 		writeError(w, http.StatusBadGateway, err.Error())
@@ -314,6 +330,14 @@ func (a *App) handleQingLongJobRun(w http.ResponseWriter, r *http.Request) {
 	}
 	acc, ok := a.resolveAccountRef(w, r, body.Ref)
 	if !ok {
+		return
+	}
+	if primary := fleetPrimaryOf(acc); primary > 0 && primary != acc.ID {
+		writeRawJSON(w, http.StatusConflict, apiEnvelope{
+			Code: http.StatusConflict,
+			Msg:  fmt.Sprintf("账号 %d 是多渠道子成员，无法单独取码；请改用主账号 %d 管理并运行任务", acc.ID, primary),
+			Data: map[string]any{"primary_ref": primary, "member_ref_not_allowed": true},
+		})
 		return
 	}
 	catalog, err := a.scriptCatalog(r.Context())
@@ -597,7 +621,7 @@ func (a *App) handleQingLongPush(w http.ResponseWriter, r *http.Request) {
 		}
 		setting, err := a.savePushSetting(r.Context(), acc, body)
 		if err != nil {
-			if errors.Is(err, errPushTokenRequired) {
+			if errors.Is(err, errPushTokenRequired) || errors.Is(err, errInvalidWebhookURL) || errors.Is(err, errUnsupportedPushChannel) {
 				writeError(w, http.StatusBadRequest, err.Error())
 			} else {
 				writeError(w, http.StatusBadGateway, err.Error())
@@ -662,9 +686,75 @@ func (a *App) scriptCatalog(ctx context.Context) (scriptCatalogResult, error) {
 		return result, nil
 	}
 	result.Sources = mergeScriptSources(scripts, crons)
+	if repos, repoErr := qingLongRepoRoots(a.cfg.QingLongRepo); repoErr == nil {
+		result.Sources = mergeRepoCronSources(result.Sources, crons, repos)
+	}
 	result.Total = len(scripts)
 	result.Source = scriptSourceFiles
 	return result, nil
+}
+
+// mergeRepoCronSources 补齐脚本文件池尚未覆盖、但已在青龙多仓库目录中运行的上游脚本。
+// 文件池里已有的同名脚本保持本 fork 的相对路径（包括同名 .js/.py 优先规则）；
+// 缺失项才采用上游的多仓库 TaskRoot，使 task 命令指向正确的仓库根。
+func mergeRepoCronSources(fileSources []scriptSource, crons []qingLongCron, repos []string) []scriptSource {
+	repoOrder := make(map[string]int, len(repos))
+	for i, repo := range repos {
+		repoOrder[repo] = i
+	}
+	covered := make(map[string]struct{}, len(fileSources))
+	for _, source := range fileSources {
+		covered[source.Key] = struct{}{}
+		covered[strings.ToLower(source.Name)] = struct{}{}
+	}
+	type candidate struct {
+		source scriptSource
+		rank   int
+	}
+	added := make(map[string]candidate)
+	for _, cron := range crons {
+		if strings.HasPrefix(cron.Name, managedTaskPrefix) {
+			continue
+		}
+		key, repo, ok := parseScriptKeyFromCron(cron, repos)
+		if !ok {
+			continue
+		}
+		if !validScriptKey.MatchString(key) || isIgnoredScriptKey(key) {
+			continue
+		}
+		if _, exists := covered[key]; exists {
+			continue
+		}
+		base := key
+		if idx := strings.LastIndex(base, "/"); idx >= 0 {
+			base = base[idx+1:]
+		}
+		if _, exists := covered[strings.ToLower(base)]; exists {
+			continue
+		}
+		rank, known := repoOrder[repo]
+		if !known {
+			continue
+		}
+		cronCopy := cron
+		candidateSource := scriptSource{
+			Key: key, Name: base, TaskRoot: repo, Schedule: cron.getSchedule(), GlobalCron: &cronCopy,
+		}
+		if candidateSource.Schedule == "" {
+			candidateSource.Schedule = defaultAccountTaskSchedule
+		}
+		lookup := strings.ToLower(key)
+		if previous, exists := added[lookup]; !exists || rank < previous.rank {
+			added[lookup] = candidate{source: candidateSource, rank: rank}
+		}
+	}
+	out := append([]scriptSource(nil), fileSources...)
+	for _, item := range added {
+		out = append(out, item.source)
+	}
+	sort.Slice(out, func(i, j int) bool { return strings.ToLower(out[i].Key) < strings.ToLower(out[j].Key) })
+	return out
 }
 
 // 脚本目录里的文件 -> 脚本池。
@@ -939,7 +1029,7 @@ func (a *App) ensureAccountJob(ctx context.Context, acc *store.WechatAccount, sc
 	if err != nil {
 		return nil, scriptSource{}, err
 	}
-	command, taskBefore, err := a.accountTaskSpec(acc, scriptKey, setting)
+	command, taskBefore, err := a.accountTaskSpec(ctx, acc.ID, source.TaskRoot, scriptKey, setting, acc.OpenID)
 	if err != nil {
 		return nil, scriptSource{}, err
 	}
@@ -1021,46 +1111,110 @@ func normalizeCronCommand(command string) string {
 	return command
 }
 
-// accountTaskSpec 拼出「网关托管的账号任务」：命令负责跑脚本，任务前命令负责把这
-// 一次运行限定在这个账号上。
+// accountTaskSpec 拼出「网关托管的账号任务」：命令负责跑脚本，任务前命令负责把这一次运行
+// 限定在指定账号（scopeOpenID）或调用方给定的限定范围内。
 //
-// ⚠️ 隔离靠的是任务前命令把 WECHAT_OPENIDS 覆写成该账号的 openid：脚本池里的脚本按
-// WECHAT_SERVER + WECHAT_OPENIDS 取账号，WECHAT_OPENIDS 留空或写 ALL 时会去网关
-// /instances 枚举全部账号 —— 那正是「点运行却把所有账号跑了一遍」的原因。
-// 只有网关建的任务会被限定；用户自己在青龙里建的任务不受影响，仍按全局
-// WECHAT_OPENIDS（想跑全部账号就写 ALL）。
-func (a *App) accountTaskSpec(acc *store.WechatAccount, scriptPath string, setting *store.AccountPushSetting) (string, string, error) {
-	// scriptPath 就是脚本相对青龙脚本目录的完整路径（如 code脚本/绿鼻子.js），
-	// 青龙的 task 命令认这个写法，不用再拼目录前缀。
-	if !validScriptPath(scriptPath) {
+// 上游 v0.3.23 的多仓库任务以 taskRoot/scriptKey 生成 task 命令；本地脚本池来源的
+// source.TaskRoot 为空时沿用 task scriptKey。WECHAT_OPENIDS 仅在调用方显式传入账号
+// openid 时写入，沿用 v17 的单账号隔离；不传时保持上游按环境变量引用推送的格式。
+func (a *App) accountTaskSpec(ctx context.Context, accountID int64, taskRoot, scriptKey string, setting *store.AccountPushSetting, scopeOpenID ...string) (string, string, error) {
+	if !validScriptKey.MatchString(scriptKey) || !validScriptPath(scriptKey) {
 		return "", "", fmt.Errorf("脚本路径不合法")
 	}
-	if !regexp.MustCompile(`^[A-Za-z0-9_.:-]+$`).MatchString(a.cfg.QingLongServer) {
+	serverAddr, _ := a.qingLongServerSetting(ctx)
+	if !validPanelServerAddr.MatchString(serverAddr) {
 		return "", "", fmt.Errorf("YYB_QINGLONG_SERVER 格式不合法")
 	}
-	if !validOpenIDForTask(acc.OpenID) {
-		return "", "", fmt.Errorf("账号 openid 含有无法安全写进任务的字符，无法生成只跑该账号的任务")
+	envName, _ := a.qingLongServerEnvName(ctx)
+	if !validPanelEnvVarName.MatchString(envName) {
+		return "", "", fmt.Errorf("YYB_QINGLONG_SERVER_ENV 格式不合法")
+	}
+	taskRoot = strings.Trim(strings.TrimSpace(taskRoot), "/")
+	if taskRoot != "" && !validQingLongTaskRoot(taskRoot) {
+		return "", "", fmt.Errorf("YYB_QINGLONG_REPO 格式不合法")
+	}
+	var openid string
+	if len(scopeOpenID) > 0 {
+		openid = strings.TrimSpace(scopeOpenID[0])
+		if !validOpenIDForTask(openid) {
+			return "", "", fmt.Errorf("账号 openid 含有无法安全写进任务的字符，无法生成只跑该账号的任务")
+		}
 	}
 	pushKey, pushPlusToken, pushPlusTopic, qywxKey := "''", "''", "''", "''"
-	switch setting.Channel {
-	case "serverchan":
-		pushKey = envReference(setting.TokenEnvName)
-	case "pushplus":
-		pushPlusToken = envReference(setting.TokenEnvName)
-		if setting.TopicEnvName != "" {
-			pushPlusTopic = envReference(setting.TopicEnvName)
+	webhookURL, webhookMethod, webhookContentType, webhookBody := "''", "''", "''", "''"
+	if setting != nil {
+		switch setting.Channel {
+		case "serverchan":
+			pushKey = envReference(setting.TokenEnvName)
+		case "pushplus":
+			pushPlusToken = envReference(setting.TokenEnvName)
+			if setting.TopicEnvName != "" {
+				pushPlusTopic = envReference(setting.TopicEnvName)
+			}
+		case "qywx":
+			qywxKey = envReference(setting.TokenEnvName)
+		case "webhook":
+			webhookURL = envReference(setting.TokenEnvName)
+			webhookMethod = "'POST'"
+			webhookContentType = "'application/json'"
+			webhookBody = `'{"title":"$title","content":"$content"}'`
 		}
-	case "qywx":
-		qywxKey = envReference(setting.TokenEnvName)
 	}
-	command := "task " + scriptPath
-	// WECHAT_OPENIDS 是脚本池里脚本认的账号清单（见 code脚本/wechat_tools.*）：
-	// 在这里写死成本账号，脚本就不会再去 /instances 枚举全部账号。
+	command := "task " + scriptKey
+	if taskRoot != "" {
+		command = fmt.Sprintf("task %s/%s", taskRoot, scriptKey)
+	}
 	taskBefore := fmt.Sprintf(
-		"export YYB_SERVER='%s@%d'; export WECHAT_OPENIDS='%s'; export PUSH_KEY=%s; export PUSH_PLUS_TOKEN=%s; export PUSH_PLUS_USER=%s; export QYWX_KEY=%s",
-		a.cfg.QingLongServer, acc.ID, acc.OpenID, pushKey, pushPlusToken, pushPlusTopic, qywxKey,
+		"export %s='%s@%d'; export PUSH_KEY=%s; export PUSH_PLUS_TOKEN=%s; export PUSH_PLUS_USER=%s; export QYWX_KEY=%s; export WEBHOOK_URL=%s; export WEBHOOK_METHOD=%s; export WEBHOOK_CONTENT_TYPE=%s; export WEBHOOK_BODY=%s",
+		envName, serverAddr, accountID, pushKey, pushPlusToken, pushPlusTopic, qywxKey, webhookURL, webhookMethod, webhookContentType, webhookBody,
 	)
+	if openid != "" {
+		taskBefore += fmt.Sprintf("; export WECHAT_OPENIDS='%s'", openid)
+	}
 	return command, taskBefore, nil
+}
+
+func qingLongRepoRoots(raw string) ([]string, error) {
+	parts := strings.FieldsFunc(raw, func(r rune) bool {
+		return r == ',' || r == ';' || r == '\n' || r == '\r'
+	})
+	seen := make(map[string]struct{}, len(parts))
+	repos := make([]string, 0, len(parts))
+	for _, part := range parts {
+		repo := strings.Trim(strings.TrimSpace(part), "/")
+		if repo == "" {
+			continue
+		}
+		if !validQingLongTaskRoot(repo) {
+			return nil, fmt.Errorf("YYB_QINGLONG_REPO 格式不合法: %s", repo)
+		}
+		if _, exists := seen[repo]; exists {
+			continue
+		}
+		seen[repo] = struct{}{}
+		repos = append(repos, repo)
+	}
+	if len(repos) == 0 {
+		return nil, fmt.Errorf("YYB_QINGLONG_REPO 未配置")
+	}
+	if _, legacy := seen[enhancedLegacyScriptsRoot]; legacy {
+		if _, main := seen[enhancedMainScriptsRoot]; !main {
+			repos = append(repos, enhancedMainScriptsRoot)
+		}
+	}
+	return repos, nil
+}
+
+func validQingLongTaskRoot(root string) bool {
+	if !regexp.MustCompile(`^[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*$`).MatchString(root) {
+		return false
+	}
+	for _, segment := range strings.Split(root, "/") {
+		if segment == "." || segment == ".." {
+			return false
+		}
+	}
+	return true
 }
 
 func envReference(name string) string {
@@ -1070,7 +1224,11 @@ func envReference(name string) string {
 	return `"${` + name + `:-}"`
 }
 
-var errPushTokenRequired = errors.New("首次配置该推送渠道时必须填写 Token 或 Key")
+var (
+	errPushTokenRequired      = errors.New("首次配置该推送渠道时必须填写 Token 或 Key")
+	errInvalidWebhookURL      = errors.New("Webhook 地址必须是有效的 http:// 或 https:// URL")
+	errUnsupportedPushChannel = errors.New("不支持的推送渠道")
+)
 
 func pushEnvNames(accountID int64) map[string][2]string {
 	prefix := "YYB_RUN_ACCOUNT_" + strconv.FormatInt(accountID, 10) + "_"
@@ -1078,6 +1236,7 @@ func pushEnvNames(accountID int64) map[string][2]string {
 		"serverchan": {prefix + "SERVERCHAN_KEY", ""},
 		"pushplus":   {prefix + "PUSHPLUS_TOKEN", prefix + "PUSHPLUS_TOPIC"},
 		"qywx":       {prefix + "QYWX_KEY", ""},
+		"webhook":    {prefix + "WEBHOOK_URL", ""},
 	}
 }
 
@@ -1089,10 +1248,10 @@ func (a *App) savePushSetting(ctx context.Context, acc *store.WechatAccount, bod
 	names := pushEnvNames(acc.ID)
 	if channel != "none" {
 		if _, ok := names[channel]; !ok {
-			return nil, fmt.Errorf("不支持的推送渠道")
+			return nil, errUnsupportedPushChannel
 		}
 	}
-	allNames := make([]string, 0, 4)
+	allNames := make([]string, 0, 5)
 	for _, pair := range names {
 		allNames = append(allNames, pair[0])
 		if pair[1] != "" {
@@ -1120,6 +1279,11 @@ func (a *App) savePushSetting(ctx context.Context, acc *store.WechatAccount, bod
 	token := strings.TrimSpace(body.Token)
 	if token == "" && !configured {
 		return nil, errPushTokenRequired
+	}
+	if channel == "webhook" && token != "" {
+		if _, err := validateWebhookURL(token); err != nil {
+			return nil, errInvalidWebhookURL
+		}
 	}
 	if token != "" {
 		if err := a.qinglong.upsertEnv(ctx, selected[0], token, fmt.Sprintf("wxcode-YYB 账号 %d %s 推送", acc.ID, channel)); err != nil {
@@ -1179,7 +1343,7 @@ func (a *App) refreshAccountJobCommands(ctx context.Context, acc *store.WechatAc
 		if !found {
 			continue
 		}
-		command, taskBefore, err := a.accountTaskSpec(acc, key, setting)
+		command, taskBefore, err := a.accountTaskSpec(ctx, acc.ID, source.TaskRoot, key, setting, acc.OpenID)
 		if err != nil {
 			return err
 		}
@@ -1214,7 +1378,7 @@ func (a *App) refreshAccountJobCommands(ctx context.Context, acc *store.WechatAc
 		if !found {
 			continue
 		}
-		command, taskBefore, specErr := a.userTaskSpec(ownerKey, acc, accounts, key, setting)
+		command, taskBefore, specErr := a.userTaskSpecFor(ctx, ownerKey, acc, accounts, key, setting, source.TaskRoot)
 		if specErr != nil {
 			continue
 		}
@@ -1237,6 +1401,48 @@ func findScriptSource(sources []scriptSource, key string) (scriptSource, bool) {
 	return scriptSource{}, false
 }
 
+func (a *App) refreshAllManagedJobCommands(ctx context.Context) error {
+	if !a.qinglong.configured() {
+		return nil
+	}
+	accounts, err := a.db.ListAccounts(ctx)
+	if err != nil {
+		return err
+	}
+	// Avoid hitting the panel's cron API when no account has managed jobs.
+	hasJobs := false
+	for _, acc := range accounts {
+		jobs, listErr := a.db.ListAccountScriptJobs(ctx, acc.ID)
+		if listErr != nil {
+			return listErr
+		}
+		if len(jobs) > 0 {
+			hasJobs = true
+			break
+		}
+		userJobs, userListErr := a.db.ListUserScriptJobs(ctx, a.accountOwnerKey(ctx, acc))
+		if userListErr != nil {
+			return userListErr
+		}
+		if len(userJobs) > 0 {
+			hasJobs = true
+			break
+		}
+	}
+	if !hasJobs {
+		return nil
+	}
+	for _, acc := range accounts {
+		setting, settingErr := a.db.AccountPushSettingOrDefault(ctx, acc.ID)
+		if settingErr != nil {
+			return settingErr
+		}
+		if err := a.refreshAccountJobCommands(ctx, acc, setting); err != nil {
+			return err
+		}
+	}
+	return nil
+}
 func (a *App) pushSettingPublic(ctx context.Context, setting *store.AccountPushSetting) (pushSettingPublic, error) {
 	out := pushSettingPublic{Channel: setting.Channel}
 	if setting.Channel == "none" || setting.TokenEnvName == "" {
@@ -1359,11 +1565,25 @@ func userScopeOpenIDs(accounts []*store.WechatAccount) ([]string, error) {
 // 与 accountTaskSpec 的唯一区别就是 WECHAT_OPENIDS：这里写全部 openid，
 // 脚本就不会去 /instances 枚举全部账号，也就不会跑到别人的账号上。
 func (a *App) userTaskSpec(ownerKey int64, anchor *store.WechatAccount, accounts []*store.WechatAccount, scriptPath string, setting *store.AccountPushSetting) (string, string, error) {
+	return a.userTaskSpecFor(context.Background(), ownerKey, anchor, accounts, scriptPath, setting, "")
+}
+
+// userTaskSpecFor 是带热配置上下文和多仓库 TaskRoot 的登录账号级任务构造器。
+func (a *App) userTaskSpecFor(ctx context.Context, ownerKey int64, anchor *store.WechatAccount, accounts []*store.WechatAccount, scriptPath string, setting *store.AccountPushSetting, taskRoot string) (string, string, error) {
 	if !validScriptPath(scriptPath) {
 		return "", "", fmt.Errorf("脚本路径不合法")
 	}
-	if !regexp.MustCompile(`^[A-Za-z0-9_.:-]+$`).MatchString(a.cfg.QingLongServer) {
+	serverAddr, _ := a.qingLongServerSetting(ctx)
+	if !validPanelServerAddr.MatchString(serverAddr) {
 		return "", "", fmt.Errorf("YYB_QINGLONG_SERVER 格式不合法")
+	}
+	envName, _ := a.qingLongServerEnvName(ctx)
+	if !validPanelEnvVarName.MatchString(envName) {
+		return "", "", fmt.Errorf("YYB_QINGLONG_SERVER_ENV 格式不合法")
+	}
+	taskRoot = strings.Trim(strings.TrimSpace(taskRoot), "/")
+	if taskRoot != "" && !validQingLongTaskRoot(taskRoot) {
+		return "", "", fmt.Errorf("YYB_QINGLONG_REPO 格式不合法")
 	}
 	openids, err := userScopeOpenIDs(accounts)
 	if err != nil {
@@ -1374,6 +1594,7 @@ func (a *App) userTaskSpec(ownerKey int64, anchor *store.WechatAccount, accounts
 		anchorID = anchor.ID
 	}
 	pushKey, pushPlusToken, pushPlusTopic, qywxKey := "''", "''", "''", "''"
+	webhookURL, webhookMethod, webhookContentType, webhookBody := "''", "''", "''", "''"
 	if setting != nil {
 		switch setting.Channel {
 		case "serverchan":
@@ -1385,12 +1606,20 @@ func (a *App) userTaskSpec(ownerKey int64, anchor *store.WechatAccount, accounts
 			}
 		case "qywx":
 			qywxKey = envReference(setting.TokenEnvName)
+		case "webhook":
+			webhookURL = envReference(setting.TokenEnvName)
+			webhookMethod = "'POST'"
+			webhookContentType = "'application/json'"
+			webhookBody = `'{"title":"$title","content":"$content"}'`
 		}
 	}
 	command := "task " + scriptPath
+	if taskRoot != "" {
+		command = fmt.Sprintf("task %s/%s", taskRoot, scriptPath)
+	}
 	taskBefore := fmt.Sprintf(
-		"export YYB_SERVER='%s@%d'; export WECHAT_OPENIDS='%s'; export PUSH_KEY=%s; export PUSH_PLUS_TOKEN=%s; export PUSH_PLUS_USER=%s; export QYWX_KEY=%s",
-		a.cfg.QingLongServer, anchorID, strings.Join(openids, ","), pushKey, pushPlusToken, pushPlusTopic, qywxKey,
+		"export %s='%s@%d'; export PUSH_KEY=%s; export PUSH_PLUS_TOKEN=%s; export PUSH_PLUS_USER=%s; export QYWX_KEY=%s; export WEBHOOK_URL=%s; export WEBHOOK_METHOD=%s; export WEBHOOK_CONTENT_TYPE=%s; export WEBHOOK_BODY=%s; export WECHAT_OPENIDS='%s'",
+		envName, serverAddr, anchorID, pushKey, pushPlusToken, pushPlusTopic, qywxKey, webhookURL, webhookMethod, webhookContentType, webhookBody, strings.Join(openids, ","),
 	)
 	return command, taskBefore, nil
 }
@@ -1455,7 +1684,7 @@ func (a *App) ensureUserJob(ctx context.Context, acc *store.WechatAccount, scrip
 	if err != nil {
 		return nil, scriptSource{}, err
 	}
-	command, taskBefore, err := a.userTaskSpec(ownerKey, acc, accounts, resolved, setting)
+	command, taskBefore, err := a.userTaskSpecFor(ctx, ownerKey, acc, accounts, resolved, setting, source.TaskRoot)
 	if err != nil {
 		return nil, scriptSource{}, err
 	}
@@ -1538,7 +1767,7 @@ func (a *App) syncUserJobs(ctx context.Context, ownerKey int64, catalog scriptCa
 			out = append(out, job)
 			continue
 		}
-		command, taskBefore, err := a.userTaskSpec(ownerKey, anchor, accounts, key, setting)
+		command, taskBefore, err := a.userTaskSpecFor(ctx, ownerKey, anchor, accounts, key, setting, source.TaskRoot)
 		if err != nil {
 			out = append(out, job)
 			continue

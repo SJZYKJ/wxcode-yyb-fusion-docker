@@ -36,7 +36,26 @@ const (
 	// DefaultRefreshInterval is a conservative access-token refresh schedule,
 	// not the lifetime of the longer scan/refresh authorization.
 	DefaultRefreshInterval = 2 * 60 * 60
+	// CefViewUserAgent is the WebView UA used on syzs_oauth callbacks.
+	CefViewUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0 CefView/1.0 (Windows; en-us) SYZSAppClient/6.10.7110.578 Safari/537.36"
 )
+
+// CallbackError carries the gateway HTTP status and business code returned by syzs_oauth.
+type CallbackError struct {
+	Status int
+	Code   int
+	Reason string
+}
+
+func (e *CallbackError) Error() string {
+	if e.Code != 0 {
+		if e.Reason != "" {
+			return fmt.Sprintf("GameAssist code exchange HTTP %d (code=%d %s)", e.Status, e.Code, e.Reason)
+		}
+		return fmt.Sprintf("GameAssist code exchange HTTP %d (code=%d)", e.Status, e.Code)
+	}
+	return fmt.Sprintf("GameAssist code exchange HTTP %d", e.Status)
+}
 
 // ExchangeRejectedError carries only the gateway business code, never the
 // upstream message text.
@@ -79,6 +98,12 @@ func (c Credentials) Validate() error {
 // chooses to hand the tokens over through cookies instead, the session jar
 // (carried by QR sessions) still yields them.
 func ExchangeCode(ctx context.Context, client *http.Client, code, state string) (Credentials, error) {
+	return ExchangeCodeWithDevice(ctx, client, code, state, "", "")
+}
+
+// ExchangeCodeWithDevice performs the syzs_oauth exchange carrying the
+// session's device cookies alongside the authorization code.
+func ExchangeCodeWithDevice(ctx context.Context, client *http.Client, code, state, guid, qimei36 string) (Credentials, error) {
 	if strings.TrimSpace(code) == "" {
 		return Credentials{}, errors.New("GameAssist authorize code missing")
 	}
@@ -116,16 +141,28 @@ func ExchangeCode(ctx context.Context, client *http.Client, code, state string) 
 		Jar:           client.Jar,
 		CheckRedirect: client.CheckRedirect,
 	}
-	req.Header.Set("Accept", "text/html,application/json")
+	req.Header.Set("Accept", "text/html,application/json,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8")
+	req.Header.Set("Accept-Language", "zh-CN,zh;q=0.9")
 	req.Header.Set("Referer", "https://open.weixin.qq.com/")
-	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
+	req.Header.Set("User-Agent", CefViewUserAgent)
+	if guid = strings.TrimSpace(guid); guid != "" {
+		// The login WebView writes the device identity for .qq.com before the
+		// redirect; syzs_oauth and login_result.html both read these cookies
+		// (login_result.html uses the syzs_prefix + name convention).
+		req.AddCookie(&http.Cookie{Name: "guid", Value: guid})
+		req.AddCookie(&http.Cookie{Name: "syzs_guid", Value: guid})
+		req.AddCookie(&http.Cookie{Name: "pcyyb_guid", Value: guid})
+	}
+	if qimei36 = strings.TrimSpace(qimei36); qimei36 != "" {
+		req.AddCookie(&http.Cookie{Name: "qimei36", Value: qimei36})
+	}
 	resp, err := hopClient.Do(req)
 	if err != nil {
 		return Credentials{}, errors.New("GameAssist code exchange transport failed")
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != 200 {
-		return Credentials{}, fmt.Errorf("GameAssist code exchange HTTP %d", resp.StatusCode)
+		return Credentials{}, exchangeHTTPError(resp)
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, 1_000_001))
 	if err != nil {
@@ -146,6 +183,10 @@ func ExchangeCode(ctx context.Context, client *http.Client, code, state string) 
 		fillFromHTML(&creds, data)
 	}
 	if creds.Validate() == nil {
+		creds.LoginType = normalizeLoginType(creds.LoginType)
+		if creds.LoginType == "" {
+			creds.LoginType = "WX"
+		}
 		if creds.ExpiresAt == 0 {
 			creds.ExpiresIn = DefaultRefreshInterval
 			creds.ExpiresAt = time.Now().Unix() + creds.ExpiresIn
@@ -167,6 +208,25 @@ func ExchangeCode(ctx context.Context, client *http.Client, code, state string) 
 		return Credentials{}, parseErr
 	}
 	return Credentials{}, creds.Validate()
+}
+
+// exchangeHTTPError reports a non-200 callback status with an optional gateway
+// business code while omitting raw response body text.
+func exchangeHTTPError(resp *http.Response) error {
+	data, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	var top map[string]json.RawMessage
+	if json.Unmarshal(data, &top) == nil {
+		if raw, ok := top["code"]; ok {
+			if n, err := decodeInt(raw); err == nil {
+				reason := ""
+				if msg := decodeString(top, "msg"); strings.HasPrefix(msg, "RC_") && len(msg) <= 64 {
+					reason = msg
+				}
+				return &CallbackError{Status: resp.StatusCode, Code: n, Reason: reason}
+			}
+		}
+	}
+	return &CallbackError{Status: resp.StatusCode}
 }
 
 // parseExchange decodes the syzs gateway answer. Observed shapes: the
@@ -205,7 +265,7 @@ func parseExchange(data []byte) (Credentials, error) {
 		OpenID:       decodeString(body, "openId", "open_id"),
 		AccessToken:  decodeString(body, "accessToken", "access_token"),
 		RefreshToken: decodeString(body, "refreshToken", "refresh_token"),
-		LoginType:    decodeString(body, "loginType", "login_type"),
+		LoginType:    normalizeLoginType(decodeString(body, "loginType", "login_type")),
 		Nickname:     decodeString(body, "username", "nickname", "nickName"),
 		Scope:        decodeString(body, "scope"),
 	}
@@ -357,6 +417,10 @@ func (c *Credentials) fillFromCookies(jar http.CookieJar, rawURL string) {
 	}
 }
 
+func normalizeLoginType(s string) string {
+	return strings.ToUpper(strings.TrimSpace(s))
+}
+
 // fillFromCookie applies one callback cookie. Values may be URL-encoded by
 // the gateway (observed scope with %2C); decode tolerantly.
 func (c *Credentials) fillFromCookie(name, value string) {
@@ -379,7 +443,7 @@ func (c *Credentials) fillFromCookie(name, value string) {
 		}
 	case "logintype":
 		if c.LoginType == "" {
-			c.LoginType = value
+			c.LoginType = normalizeLoginType(value)
 		}
 	case "nickname":
 		if c.Nickname == "" {

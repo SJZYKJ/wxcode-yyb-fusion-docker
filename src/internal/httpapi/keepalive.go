@@ -19,6 +19,9 @@ import (
 const (
 	keepAliveRetryBackoff        = 5 * time.Minute
 	keepAliveExpiredRetryBackoff = 15 * time.Minute
+	nativeKeepAliveInterval      = 18 * time.Hour
+	nativeKeepAlivePSKAhead      = 24 * time.Hour
+	nativeKeepAliveBackoff       = 30 * time.Minute
 )
 
 // What the events that report a death say about the account's last requests: the
@@ -59,6 +62,10 @@ func (a *App) keepAliveLoop(ctx context.Context) {
 }
 
 func (a *App) refreshDueAccounts(ctx context.Context) {
+	a.refreshDueAccountsAt(ctx, time.Now())
+}
+
+func (a *App) refreshDueAccountsAt(ctx context.Context, now time.Time) {
 	accounts, err := a.db.ListAccounts(ctx)
 	if err != nil {
 		if ctx.Err() == nil {
@@ -74,10 +81,47 @@ accountsLoop:
 		if ctx.Err() != nil {
 			break accountsLoop
 		}
-		if accountStatus(acc) == "expired" || acc.SessionOnly() {
+		if accountStatus(acc) == "expired" {
 			continue
 		}
-		if a.keepAliveShouldSkip(ctx, acc, time.Now()) {
+		if protocol.IsNativeOnlyAccount(acc) {
+			routeProxy, due := a.resolveNativeKeepAliveRoute(ctx, acc, now)
+			if !due {
+				continue
+			}
+			select {
+			case sem <- struct{}{}:
+			case <-ctx.Done():
+				break accountsLoop
+			}
+			wg.Add(1)
+			go func(acc *store.WechatAccount, routeProxy string) {
+				defer wg.Done()
+				defer func() { <-sem }()
+				accountCtx, cancel := context.WithTimeout(ctx, keepAliveAccountTimeout(a.cfg.RequestTimeout))
+				defer cancel()
+				a.runNativeKeepAlive(accountCtx, acc, routeProxy, true)
+			}(acc, routeProxy)
+			continue
+		}
+		if a.keepAliveShouldSkip(ctx, acc, now) {
+			if protocol.ProviderOf(acc) == "qbbrowser" {
+				if routeProxy, due := a.resolveStandbyNativeKeepAliveRoute(ctx, acc, now); due {
+					select {
+					case sem <- struct{}{}:
+					case <-ctx.Done():
+						break accountsLoop
+					}
+					wg.Add(1)
+					go func(acc *store.WechatAccount, routeProxy string) {
+						defer wg.Done()
+						defer func() { <-sem }()
+						accountCtx, cancel := context.WithTimeout(ctx, keepAliveAccountTimeout(a.cfg.RequestTimeout))
+						defer cancel()
+						a.runNativeKeepAlive(accountCtx, acc, routeProxy, false)
+					}(acc, routeProxy)
+				}
+			}
 			continue
 		}
 		select {
@@ -111,14 +155,110 @@ accountsLoop:
 				}
 				return
 			}
-			a.clearKeepAliveRetry(acc.ID)
-			if refreshed {
-				a.events.Emit("keepalive.renewed", eventlog.ForAccount(acc))
-				log.Printf("keepalive: account id=%d credentials renewed", acc.ID)
+			if !refreshed {
+				if creds := protocol.CredentialsFromMap(acc.Credentials); creds.ExpiresAt > 0 && time.Now().Unix() >= creds.ExpiresAt {
+					now := time.Now()
+					a.setKeepAliveRetry(acc.ID, now.Add(keepAliveFailureBackoff(creds, now)))
+				} else {
+					a.clearKeepAliveRetry(acc.ID)
+				}
+				return
 			}
+			a.clearKeepAliveRetry(acc.ID)
+			a.events.Emit("keepalive.renewed", eventlog.ForAccount(acc))
+			log.Printf("keepalive: account id=%d credentials renewed", acc.ID)
 		}(acc)
 	}
 	wg.Wait()
+}
+
+func (a *App) resolveNativeKeepAliveRoute(ctx context.Context, acc *store.WechatAccount, now time.Time) (string, bool) {
+	if !protocol.IsNativeOnlyAccount(acc) {
+		return "", false
+	}
+	return a.resolveNativeRouteForDue(ctx, acc, now)
+}
+
+// resolveStandbyNativeKeepAliveRoute schedules background AutoAuth rotation for
+// alive standalone QQBrowser accounts that already hold an established ILink
+// session, keeping a warm native standby if OAuth is later revoked.
+func (a *App) resolveStandbyNativeKeepAliveRoute(ctx context.Context, acc *store.WechatAccount, now time.Time) (string, bool) {
+	if acc == nil || accountStatus(acc) != "alive" || protocol.ProviderOf(acc) != "qbbrowser" || protocol.IsNativeOnlyAccount(acc) {
+		return "", false
+	}
+	return a.resolveNativeRouteForDue(ctx, acc, now)
+}
+
+func (a *App) resolveNativeRouteForDue(ctx context.Context, acc *store.WechatAccount, now time.Time) (string, bool) {
+	if acc == nil || accountStatus(acc) == "expired" {
+		return "", false
+	}
+	if setting, err := a.db.AccountProxySettingOrDefault(ctx, acc.ID); err == nil && setting.Mode == "api" {
+		return "", false
+	}
+	if a.keepAliveInBackoff(acc.ID, now) {
+		return "", false
+	}
+	proxyValue, fallbackDirect, err := a.resolveWXAppProxy(ctx, acc.ID)
+	if err != nil {
+		return "", false
+	}
+	if a.pool.HasNativeRecovery(ctx, acc.ID, proxyValue) {
+		return proxyValue, a.pool.NativeSessionNeedsRenewal(ctx, acc.ID, proxyValue, now, nativeKeepAliveInterval, nativeKeepAlivePSKAhead)
+	}
+	if proxyValue != "" && fallbackDirect && a.pool.HasNativeRecovery(ctx, acc.ID, "") {
+		return "", a.pool.NativeSessionNeedsRenewal(ctx, acc.ID, "", now, nativeKeepAliveInterval, nativeKeepAlivePSKAhead)
+	}
+	return "", false
+}
+
+func (a *App) runNativeKeepAlive(ctx context.Context, acc *store.WechatAccount, routeProxy string, expireOnReject bool) {
+	renew := a.renewNativeSession
+	if renew == nil {
+		renew = a.pool.RenewNativeSession
+	}
+	renewed, err := renew(ctx, acc, routeProxy, nativeKeepAliveInterval, nativeKeepAlivePSKAhead, false)
+	if err != nil {
+		fields := eventlog.ForAccount(acc)
+		fields.Rejections = eventRejections(err)
+		a.events.Emit("keepalive.native_failed", fields)
+		var aaRejected *protocol.AutoAuthRejectedError
+		if expireOnReject && errors.As(err, &aaRejected) && aaRejected.Stage == "business" && aaRejected.Code == -13 && !a.pool.HasReusableSession(ctx, acc.ID, routeProxy) {
+			applied, saveErr := a.db.ApplyCredentialRefresh(ctx, acc, "", nil, "expired")
+			if saveErr == nil && applied {
+				a.invalidateProxyLease(acc.ID)
+				a.clearKeepAliveRetry(acc.ID)
+				a.notifyOffline(acc, "expired", err)
+				fields.Recent = a.events.Recent(acc.ID, deathContextWindow, deathContextMax)
+				a.events.Emit("account.expired", fields)
+			}
+			return
+		}
+		a.setKeepAliveRetry(acc.ID, time.Now().Add(nativeKeepAliveBackoff))
+		if ctx.Err() == nil {
+			log.Printf("keepalive: account id=%d native session refresh failed: %v", acc.ID, err)
+		}
+		return
+	}
+	a.clearKeepAliveRetry(acc.ID)
+	if renewed {
+		a.events.Emit("keepalive.native_renewed", eventlog.ForAccount(acc))
+		log.Printf("keepalive: account id=%d native session renewed", acc.ID)
+	}
+}
+
+func (a *App) keepAliveInBackoff(accountID int64, now time.Time) bool {
+	a.keepAliveRetryMu.Lock()
+	defer a.keepAliveRetryMu.Unlock()
+	retryAt, ok := a.keepAliveRetryAt[accountID]
+	if !ok {
+		return false
+	}
+	if !now.Before(retryAt) {
+		delete(a.keepAliveRetryAt, accountID)
+		return false
+	}
+	return true
 }
 
 func (a *App) keepAliveShouldSkip(ctx context.Context, acc *store.WechatAccount, now time.Time) bool {
@@ -135,17 +275,7 @@ func (a *App) keepAliveShouldSkip(ctx context.Context, acc *store.WechatAccount,
 	if !credentialsDueForRefresh(protocol.CredentialsFromMap(acc.Credentials), now, ahead) {
 		return true
 	}
-	a.keepAliveRetryMu.Lock()
-	defer a.keepAliveRetryMu.Unlock()
-	retryAt, ok := a.keepAliveRetryAt[acc.ID]
-	if !ok {
-		return false
-	}
-	if !now.Before(retryAt) {
-		delete(a.keepAliveRetryAt, acc.ID)
-		return false
-	}
-	return true
+	return a.keepAliveInBackoff(acc.ID, now)
 }
 
 func (a *App) setKeepAliveRetry(accountID int64, retryAt time.Time) {
@@ -171,7 +301,15 @@ func keepAliveFailureBackoff(creds protocol.LoginBufferCredentials, now time.Tim
 		return keepAliveExpiredRetryBackoff
 	}
 	// A five-minute delay would skip the entire official four-minute window.
-	return min(keepAliveRetryBackoff, max(30*time.Second, remaining/2))
+	// Stay below half the remaining lifetime with a margin: the keepalive
+	// ticker is aligned to its own start, so a backoff of exactly remaining/2
+	// makes the next tick arrive milliseconds before retryAt and skips it,
+	// pushing the retry onto the expiry itself.
+	backoff := remaining/2 - 15*time.Second
+	if backoff < 30*time.Second {
+		backoff = 30 * time.Second
+	}
+	return min(keepAliveRetryBackoff, backoff)
 }
 
 func keepAliveAccountTimeout(requestTimeout time.Duration) time.Duration {
@@ -302,8 +440,13 @@ func (a *App) refreshAccountOnce(ctx context.Context, acc *store.WechatAccount, 
 		}
 		return status, false, err
 	}
-	// Save a rotated token before any subsequent upstream request. A cancelled
-	// browser request must not discard a refresh already accepted by the server.
+	// Only a moved expiry or rotated token counts as a renewal; confirmation-only
+	// probes preserve the existing credential state and schedule without rewriting.
+	renewed := refreshed.ExpiresAt != creds.ExpiresAt ||
+		refreshed.AccessToken != creds.AccessToken || refreshed.RefreshToken != creds.RefreshToken
+	if !renewed && accountStatus(latest) == "alive" && !force {
+		return "alive", false, nil
+	}
 	saveCtx, cancelSave := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	applied, err := a.db.ApplyCredentialRefresh(saveCtx, latest, latest.LoginBuffer, refreshed.ToMap(), "alive")
 	if err != nil || !applied {
@@ -317,30 +460,30 @@ func (a *App) refreshAccountOnce(ctx context.Context, acc *store.WechatAccount, 
 		cancelSave()
 		// Official token keepalive does not obtain a new ILink login buffer.
 		// Buffer recovery happens on demand, when a protocol call needs it.
-		return "alive", true, nil
+		return "alive", renewed, nil
 	}
 	saved, err := a.db.GetAccount(saveCtx, latest.ID)
 	cancelSave()
 	if err != nil {
-		return "alive", true, err
+		return "alive", renewed, err
 	}
 	if saved.OpenID != latest.OpenID || protocol.CredentialsFromMap(saved.Credentials) != refreshed {
-		return "unknown", true, errors.New("account changed after refresh; buffer request skipped")
+		return "unknown", renewed, errors.New("account changed after refresh; buffer request skipped")
 	}
 	buffer, err := a.fetchLoginBufferWithProxy(ctx, refreshed, proxyValue, fallbackDirect)
 	if err != nil {
-		return "alive", true, fmt.Errorf("credentials renewed; fetch login buffer: %w", err)
+		return "alive", renewed, fmt.Errorf("credentials renewed; fetch login buffer: %w", err)
 	}
 	saveCtx, cancelSave = context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancelSave()
 	applied, err = a.db.ApplyCredentialRefresh(saveCtx, saved, buffer, saved.Credentials, "alive")
 	if err != nil {
-		return "alive", true, err
+		return "alive", renewed, err
 	}
 	if !applied {
-		return "unknown", true, errors.New("account changed while fetching login buffer; result discarded")
+		return "unknown", renewed, errors.New("account changed while fetching login buffer; result discarded")
 	}
-	return "alive", true, nil
+	return "alive", renewed, nil
 }
 
 // setAccountStatus applies the lifecycle side effects for an account status
@@ -356,6 +499,11 @@ func (a *App) setAccountStatus(ctx context.Context, accountID int64, status stri
 		a.invalidateProxyLease(accountID)
 		a.clearKeepAliveRetry(accountID)
 		a.circuit.forget(accountID)
+		if acc, err := a.db.GetAccount(ctx, accountID); err == nil && acc != nil {
+			if guid, _ := acc.Credentials["device_guid"].(string); guid != "" {
+				a.releaseUnusedDeviceSubscription(ctx, acc.ScanProduct(), guid)
+			}
+		}
 	}
 	return nil
 }

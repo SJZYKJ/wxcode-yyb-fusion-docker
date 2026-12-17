@@ -24,7 +24,7 @@ func (a *App) confirmMultiAccountLinkQR(w http.ResponseWriter, r *http.Request, 
 	}
 	result, err := a.getLoginBufferWithRetry(r.Context(), login)
 	if err != nil {
-		writeError(w, 409, "buffer not ready: "+err.Error())
+		writeBufferError(w, err, login.ProxyIn.ScanOnly)
 		return
 	}
 	login.mu.Lock()
@@ -94,7 +94,25 @@ func (a *App) confirmMultiAccountLinkQR(w http.ResponseWriter, r *http.Request, 
 			if member.Public().ScanProduct != product {
 				continue
 			}
-			if target != nil || member.OpenID != result.Credentials.OpenID && !(product == "ldplayer" && accountStatus(member) == "expired") {
+			if member.OpenID != result.Credentials.OpenID && product == "ldplayer" {
+				// LDPlayer derives the stored identity from the one-shot login
+				// ticket, so every rescan has a new OpenID even when the operator
+				// used the same WeChat account. Ask for explicit confirmation and
+				// replace this member in place after confirmation, regardless of
+				// whether the old member has been marked expired yet.
+				if target != nil {
+					writeError(w, 409, "该渠道已有多个授权，请在控制台核对；原账号未修改")
+					return
+				}
+				target = member
+				if !consent.ConfirmSameWechat {
+					needsConfirmation()
+					return
+				}
+				confirmed = true
+				continue
+			}
+			if target != nil || member.OpenID != result.Credentials.OpenID {
 				writeError(w, 409, "该渠道已有不同授权，请在控制台核对；原账号未修改")
 				return
 			}
@@ -197,7 +215,8 @@ func (a *App) confirmMultiAccountLinkQR(w http.ResponseWriter, r *http.Request, 
 	nick := pickNickname(info, result.Credentials.Nickname)
 	avatar := a.resolveAvatar(r.Context(), result.Credentials.OpenID, info)
 	acc, err := a.db.SaveAccountLinkScan(r.Context(), link, primary, target, product, result.Credentials.OpenID, result.LoginBuffer,
-		stringPtrMaybe(nick), stringPtrMaybe(avatar), info, result.Credentials.ToMapForScan(), claim, confirmed)
+		stringPtrMaybe(nick), stringPtrMaybe(avatar), info, result.Credentials.ToMapForScan(), claim,
+		store.AccountLinkScanOptions{ConfirmSameWechat: confirmed, ScanOnlyProxy: login.ProxyIn.ScanOnly})
 	if err != nil {
 		if claimedID > 0 {
 			_ = a.auth.RemoveAccountOwner(context.Background(), claimedID, *link.OwnerUserID)
